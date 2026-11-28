@@ -622,15 +622,19 @@
   // The book used to rewrite its whole DOM on every poll (2s) and every
   // live depth tick: rows vanished and reappeared under the user's scroll,
   // and a thin book (fewer than 12 levels) shrank the panel so the page
-  // jumped. Now each side always renders exactly BOOK_ROWS rows (missing
-  // levels are padded with empty rows, so the panel height never changes)
-  // and the DOM is only touched when the built HTML actually changed.
+  // jumped. First fix (12 fixed rows + skip-if-identical) was not enough:
+  // replacing innerHTML still destroys and recreates all 24 row nodes up
+  // to 4x/second, which on a phone reads as rows appearing/disappearing
+  // while scrolling. Now each side's 12 row elements are built ONCE and
+  // only their text changes — no node is ever destroyed or recreated, so
+  // the panel is geometrically stable and only the numbers move.
   // A failed poll never clears the book either: pollMarket's catch skips
   // the render, so the last good levels stay on screen until the next
   // successful poll (the server answers 502 while Binance is unreachable,
   // so a bad payload can never reach renderBook as an empty book).
   const BOOK_ROWS = 12;
   let lastBookRender = 0;
+  let bookRowEls = null; // { asks: [rowEl...], bids: [rowEl...] } — built once
   function onDepth(data) {
     // Websocket depth payload: { b: [[price, qty], ...], a: [...] }.
     renderBook(data.b || [], data.a || []);
@@ -649,44 +653,69 @@
     }
     return totals;
   }
-  function bookRowsHtml(rows, totals) {
-    let html = rows.map(([p, q], i) => bookRow(p, q, totals ? totals[i] : undefined)).join('');
-    for (let i = rows.length; i < BOOK_ROWS; i++) {
-      html += '<div class="book-row"><span></span><span></span><span></span></div>';
-    }
-    return html;
+  // Build the 12 row elements per side once (the HTML ships empty #asks /
+  // #bids containers). Returns null when the book markup is absent.
+  function ensureBookRows() {
+    if (bookRowEls) return bookRowEls;
+    const asksEl = document.getElementById('asks');
+    const bidsEl = document.getElementById('bids');
+    if (!asksEl || !bidsEl) return null;
+    const build = (el) => {
+      const rows = [];
+      for (let i = 0; i < BOOK_ROWS; i++) {
+        const row = document.createElement('div');
+        row.className = 'book-row';
+        row.append(document.createElement('span'), document.createElement('span'), document.createElement('span'));
+        el.appendChild(row);
+        rows.push(row);
+      }
+      return rows;
+    };
+    bookRowEls = { asks: build(asksEl), bids: build(bidsEl) };
+    return bookRowEls;
+  }
+  // Update one row's three cells in place (text only — the node survives).
+  // A null level clears the row (thin-book padding, same height as a row).
+  function setBookRow(rowEl, price, qty, total) {
+    const s = rowEl.children;
+    const p = price == null ? '' : fmtPrice(state.symbol, price);
+    const q = qty == null ? '' : fmtNum(qty, 4);
+    const t = total == null ? '' : fmtUsd(total);
+    if (s[0].textContent !== p) s[0].textContent = p;
+    if (s[1].textContent !== q) s[1].textContent = q;
+    if (s[2].textContent !== t) s[2].textContent = t;
   }
   // Shared renderer for both shapes: websocket {b, a} and REST {bids, asks}.
   function renderBook(bids, asks) {
     const now = Date.now();
     if (now - lastBookRender < 250) return; // throttle DOM updates
     lastBookRender = now;
+    const rows = ensureBookRows();
+    if (!rows) return;
     // Explicit sort — never trust the feed's order: asks ascending, bids
     // descending, so the best price on each side sits next to the mid line.
     const asksSorted = [...(asks || [])].sort((a, b) => Number(a[0]) - Number(b[0]));
     const bidsSorted = [...(bids || [])].sort((a, b) => Number(b[0]) - Number(a[0]));
     const asksTop = asksSorted.slice(0, BOOK_ROWS).reverse(); // display: farthest -> nearest
     const bidsTop = bidsSorted.slice(0, BOOK_ROWS); // display: nearest -> farthest
-    const asksEl = document.getElementById('asks');
-    const bidsEl = document.getElementById('bids');
-    const asksHtml = bookRowsHtml(asksTop, cumulativeTotals(asksTop, false));
-    const bidsHtml = bookRowsHtml(bidsTop, cumulativeTotals(bidsTop, true));
-    if (asksEl.innerHTML !== asksHtml) asksEl.innerHTML = asksHtml;
-    if (bidsEl.innerHTML !== bidsHtml) bidsEl.innerHTML = bidsHtml;
+    const asksTotals = cumulativeTotals(asksTop, false);
+    const bidsTotals = cumulativeTotals(bidsTop, true);
+    for (let i = 0; i < BOOK_ROWS; i++) {
+      const a = asksTop[i];
+      setBookRow(rows.asks[i], a ? a[0] : null, a ? a[1] : null, a ? asksTotals[i] : null);
+      const b = bidsTop[i];
+      setBookRow(rows.bids[i], b ? b[0] : null, b ? b[1] : null, b ? bidsTotals[i] : null);
+    }
     const bestAsk = Number((asksSorted || [])[0]?.[0] || 0);
     const bestBid = Number((bidsSorted || [])[0]?.[0] || 0);
     const mid = document.getElementById('book-mid');
-    if (bestAsk && bestBid) {
+    if (mid && bestAsk && bestBid) {
       // No spread is charged anywhere (orders execute at the mark price);
       // the mid price is shown alone so it never reads as a cost.
       const midPrice = (bestAsk + bestBid) / 2;
       mid.textContent = fmtPrice(state.symbol, midPrice);
       mid.className = 'book-mid ' + (midPrice >= (state.lastPrice || midPrice) ? 'num-up' : 'num-down');
     }
-  }
-  function bookRow(price, qty, total) {
-    const t = total == null ? Number(price) * Number(qty) : total;
-    return `<div class="book-row"><span>${fmtPrice(state.symbol, price)}</span><span>${fmtNum(qty, 4)}</span><span>${fmtUsd(t)}</span></div>`;
   }
 
   // ---------- recent trades ----------
