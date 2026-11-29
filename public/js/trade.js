@@ -630,14 +630,24 @@
   // the panel is geometrically stable and only the numbers move.
   // A failed poll never clears the book either: pollMarket's catch skips
   // the render, so the last good levels stay on screen until the next
-  // successful poll (the server answers 502 while Binance is unreachable,
-  // so a bad payload can never reach renderBook as an empty book).
+  // successful poll (the server answers 502 while Binance is unreachable).
+  // And renderBook itself now refuses empty/one-sided payloads: the
+  // depth20 websocket used to arrive as {bids, asks} while onDepth read
+  // {b, a}, so every 100ms tick cleared the book until the next poll.
   const BOOK_ROWS = 12;
   let lastBookRender = 0;
   let bookRowEls = null; // { asks: [rowEl...], bids: [rowEl...] } — built once
   function onDepth(data) {
-    // Websocket depth payload: { b: [[price, qty], ...], a: [...] }.
-    renderBook(data.b || [], data.a || []);
+    // Two Binance depth shapes exist, and the code used to read only one:
+    // - Partial book depth (depth20@100ms, what we subscribe to):
+    //   { lastUpdateId, bids: [[price, qty], ...], asks: [...] }
+    // - Diff depth (depth@100ms): { e: 'depthUpdate', b: [...], a: [...] }
+    // Reading only b/a made every depth20 tick look like an empty book,
+    // so renderBook cleared all 24 rows and only the stale mid price
+    // stayed on screen until the next 2s REST poll restored the book.
+    // Accept both shapes.
+    if (!data) return;
+    renderBook(data.bids || data.b || [], data.asks || data.a || []);
   }
   // Cumulative totals from the spread outward (KCEX-style): the row
   // nearest the mid sums only itself; each row further out adds every row
@@ -685,8 +695,27 @@
     if (s[1].textContent !== q) s[1].textContent = q;
     if (s[2].textContent !== t) s[2].textContent = t;
   }
-  // Shared renderer for both shapes: websocket {b, a} and REST {bids, asks}.
+  // Shared renderer for both shapes: websocket {b, a} / {bids, asks} and REST {bids, asks}.
+  // A level is valid only with a finite price and a quantity > 0 (a diff
+  // update uses qty 0 to mean "level removed", and a malformed/empty
+  // payload must never wipe the last good book).
+  function validLevels(levels) {
+    return (levels || []).filter((lv) => {
+      if (!lv || lv.length < 2) return false;
+      const p = Number(lv[0]);
+      const q = Number(lv[1]);
+      return Number.isFinite(p) && p > 0 && Number.isFinite(q) && q > 0;
+    });
+  }
   function renderBook(bids, asks) {
+    // Never clear the book on an empty or one-sided payload: keep the
+    // last good levels on screen until a full, valid book arrives.
+    // This is what the blank-book screenshots were: a payload with no
+    // usable levels used to blank all 24 rows and leave only the stale
+    // mid price in the middle.
+    const bidsValid = validLevels(bids);
+    const asksValid = validLevels(asks);
+    if (!bidsValid.length || !asksValid.length) return;
     const now = Date.now();
     if (now - lastBookRender < 250) return; // throttle DOM updates
     lastBookRender = now;
@@ -694,8 +723,8 @@
     if (!rows) return;
     // Explicit sort — never trust the feed's order: asks ascending, bids
     // descending, so the best price on each side sits next to the mid line.
-    const asksSorted = [...(asks || [])].sort((a, b) => Number(a[0]) - Number(b[0]));
-    const bidsSorted = [...(bids || [])].sort((a, b) => Number(b[0]) - Number(a[0]));
+    const asksSorted = [...asksValid].sort((a, b) => Number(a[0]) - Number(b[0]));
+    const bidsSorted = [...bidsValid].sort((a, b) => Number(b[0]) - Number(a[0]));
     const asksTop = asksSorted.slice(0, BOOK_ROWS).reverse(); // display: farthest -> nearest
     const bidsTop = bidsSorted.slice(0, BOOK_ROWS); // display: nearest -> farthest
     const asksTotals = cumulativeTotals(asksTop, false);
