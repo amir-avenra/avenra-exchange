@@ -248,6 +248,15 @@
 
   function paintKlines() {
     candleSeries.setData(state.klines);
+    // Volume was missing here: when klines loaded before the Trade view
+    // opened, loadKlines() skipped setData (no series yet) and this repaint
+    // only restored the candles. The only volume bar left was the one the
+    // live kline tick added with volumeSeries.update(). Paint all of them.
+    if (volumeSeries) {
+      volumeSeries.setData(state.klines.map((k) => ({
+        time: k.time, value: k.volume, color: k.close >= k.open ? 'rgba(14,203,129,0.5)' : 'rgba(246,70,93,0.5)',
+      })));
+    }
     refreshIndicators();
     updateOhlc();
     refreshPositionOverlay();
