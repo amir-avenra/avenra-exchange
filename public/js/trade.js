@@ -1296,16 +1296,26 @@
       refreshTradeMarkers();
       const el = document.getElementById('trade-history-body');
       if (!data.trades.length) {
-        el.innerHTML = `<tr><td colspan="5" class="empty">No trades yet</td></tr>`;
+        el.innerHTML = `<tr><td colspan="6" class="empty">No trades yet</td></tr>`;
         return;
       }
-      el.innerHTML = data.trades.map((t) => `<tr>
+      el.innerHTML = data.trades.map((t) => {
+        // PnL is only stored for futures closes / liquidations (the
+        // position's realized PnL, net of the close fee). Spot fills have
+        // no PnL — show a dash instead of a misleading zero.
+        const pnl = t.pnl == null ? null : Number(t.pnl);
+        const pnlCell = pnl == null ? '—'
+          : `${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}`;
+        const pnlCls = pnl == null ? '' : (pnl >= 0 ? 'num-up' : 'num-down');
+        return `<tr>
         <td>${new Date(t.created_at).toLocaleTimeString('en-GB')}</td>
         <td class="${t.side === 'buy' ? 'num-up' : 'num-down'}">${t.side.toUpperCase()}</td>
         <td>${fmtPrice(t.symbol, t.price)}</td>
         <td>${fmtQty(t.symbol, t.qty)}</td>
         <td>${fmtUsd(t.fee)}</td>
-      </tr>`).join('');
+        <td class="${pnlCls}">${pnlCell}</td>
+      </tr>`;
+      }).join('');
     } catch { /* ignore transient */ }
   }
 
