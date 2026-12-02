@@ -264,7 +264,13 @@ main { max-width: 1080px; margin: 0 auto; }
   padding: 12px 12px 0;
 }
 .trade-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-main > .panel { margin: 12px 12px 0; }
+/* Panels in the trade and admin views are NOT direct children of <main>
+   (they live inside #trade-view / #admin-view), so `main > .panel` never
+   matched them and they stretched edge-to-edge (0px inset) while the order
+   book — inset 12px by the .trade-book-grid padding — was narrower. That
+   is why the boxes looked different sizes. Give the view panels the same
+   12px horizontal margin so every box lines up. */
+main > .panel, #trade-view > .panel, #admin-view > .panel { margin: 12px 12px 0; }
 
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin: -4px 0 10px; }
 .tab-btn {
@@ -447,4 +453,10 @@ main.show-admin > *:not(#admin-view) { display: none; }
 .pos-num b.up { color: #0ecb81; }
 .pos-num b.down { color: #f6465d; }
 .mini-chart { height: 140px; margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+/* Per-chart timeframe row (inside each position card): compact — the
+   buttons are smaller than the main chart's tf row, and the row sits
+   between the numbers grid and the chart. Changing one card's buttons
+   re-fetches only that card's chart. */
+.pos-tf-row { padding: 10px 0 0; gap: 2px; }
+.pos-tf-row .tf-btn { padding: 3px 8px; font-size: 11px; }
 .muted { color: var(--muted); font-size: 12px; }
