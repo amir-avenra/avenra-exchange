@@ -79,6 +79,14 @@ async function checkLiquidations(store, prices) {
         realized_pnl: pnl.minus(fee).toString(),
         closed_at: new Date().toISOString(),
       });
+      // A liquidation is a completed trade too: record it so it shows in
+      // Trade History (with its fee) instead of vanishing silently.
+      await store.recordTrade({
+        uid: pos.uid, symbol: pos.symbol,
+        side: pos.side === 'long' ? 'sell' : 'buy',
+        price: pos.liquidation_price, qty: pos.qty,
+        fee: fee.toString(), total: qty.mul(D(pos.liquidation_price)).toString(),
+      });
       tradeEvents.push('futures_liquidated', {
         uid: pos.uid, symbol: pos.symbol, side: pos.side,
         leverage: pos.leverage, qty: pos.qty,
