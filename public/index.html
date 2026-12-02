@@ -191,13 +191,22 @@
           <input id="fut-qty" type="number" step="any" min="0" placeholder="0.00">
         </div>
         <div class="field">
-          <label>Amount (USDT) — margin</label>
+          <label>Amount (USDT) — total cost (margin + fee)</label>
           <input id="fut-usdt" type="number" step="any" min="0" placeholder="0.00">
         </div>
+        <div class="pct-row">
+          <button data-fut-pct="25">25%</button>
+          <button data-fut-pct="50">50%</button>
+          <button data-fut-pct="75">75%</button>
+          <button data-fut-pct="100">100%</button>
+        </div>
+        <div class="info-line"><span id="fut-pct-info"></span></div>
         <div class="info-line"><span id="fut-available">Available: —</span><span>Isolated margin</span></div>
         <div class="info-line"><span>Entry (mark)</span><b id="fut-entry">—</b></div>
         <div class="info-line"><span>Margin required</span><b id="fut-margin">—</b></div>
-        <div class="info-line"><span>Fee (0.01% taker)</span><b id="fut-fee">—</b></div>
+        <div class="info-line"><span>Fee — open (0.01% taker)</span><b id="fut-fee">—</b></div>
+        <div class="info-line"><span>Fee — round trip (open + close)</span><b id="fut-fee-rt">—</b></div>
+        <div class="info-line"><span>Total cost (margin + fee)</span><b id="fut-total">—</b></div>
         <div class="info-line"><span>Est. liquidation</span><b id="fut-liq">—</b></div>
         <button id="fut-submit" class="submit long">Open Long BTC</button>
       </div>
@@ -232,10 +241,7 @@
 
   <div class="panel">
     <h3>Futures Positions</h3>
-    <table>
-      <thead><tr><th>Pair</th><th>Side</th><th>Entry</th><th>Mark</th><th>Liq. Price</th><th>Qty</th><th>uPnL (ROE)</th><th></th></tr></thead>
-      <tbody id="positions-body"><tr><td colspan="8" class="empty">Loading…</td></tr></tbody>
-    </table>
+    <div id="positions-list"><p class="empty">Loading…</p></div>
   </div>
 
   <div class="panel">
@@ -259,6 +265,13 @@
     <div class="panel">
       <h3>Open Positions — Live</h3>
       <p class="muted" style="margin:0 0 8px;">Every open position with its live chart. Trade reports arrive as Telegram messages.</p>
+      <div class="pct-row" id="admin-tf-row">
+        <button data-admin-tf="1m">1m</button>
+        <button data-admin-tf="5m">5m</button>
+        <button data-admin-tf="15m" class="type-on">15m</button>
+        <button data-admin-tf="1h">1h</button>
+        <button data-admin-tf="4h">4h</button>
+      </div>
       <div id="admin-positions"><p class="empty">Loading…</p></div>
     </div>
     <div class="panel">
