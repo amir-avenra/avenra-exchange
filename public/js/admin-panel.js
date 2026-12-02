@@ -14,7 +14,7 @@
   let usersTimer = null;
   let enabled = false;
   let pollCount = 0;
-  const charts = new Map(); // position id -> { chart, series, entryLine, liqLine, markLine, symbol, klines }
+  const charts = new Map(); // position id -> { chart, series, entryLine, liqLine, markLine, symbol, klines, tf, pos }
 
   function el(id) { return document.getElementById(id); }
 
@@ -90,12 +90,17 @@
   }
 
   // ---- live open positions (with a mini live chart each) ------------------
-  // Chart timeframe for the admin's position charts (the admin's own
-  // choice, remembered across reloads). Changing it re-fetches every
-  // position's candles at the new interval.
-  let chartTf = '15m';
-  try { chartTf = localStorage.getItem('avenra_admin_tf') || '15m'; } catch {}
+  // Every position chart has its OWN timeframe (the admin's choice per
+  // position, remembered across reloads). Changing one chart's timeframe
+  // re-fetches only that chart's candles — the other charts are untouched.
   const ADMIN_TFS = ['1m', '5m', '15m', '1h', '4h'];
+  function posTf(id) {
+    try {
+      const saved = localStorage.getItem('avenra_admin_tf_' + id);
+      if (saved && ADMIN_TFS.includes(saved)) return saved;
+    } catch {}
+    return '15m';
+  }
 
   // Short age label for a position: "45s", "12m", "2h 15m", "3d".
   function ageLabel(createdAt) {
@@ -119,6 +124,9 @@
     const liqDist = mark && liq ? (p.side === 'long' ? (mark - liq) / mark : (liq - mark) / mark) * 100 : null;
     const sideCls = p.side === 'long' ? 'long' : 'short';
     const who = p.user_name ? `${p.user} <span class="muted">(${p.user_name})</span>` : p.user;
+    const tf = posTf(p.id);
+    const tfBtns = ADMIN_TFS.map((t) =>
+      `<button class="tf-btn${t === tf ? ' active' : ''}" data-pos-tf="${t}">${t}</button>`).join('');
     return `<div class="pos-card" data-pos-id="${p.id}">
       <div class="pos-head">
         <div class="pos-who"><b>${who}</b></div>
@@ -136,6 +144,7 @@
         <div class="pos-num"><span>Liq. distance</span><b>${liqDist == null ? '—' : liqDist.toFixed(2) + '%'}</b></div>
         <div class="pos-num"><span>Open for</span><b>${p.created_at ? ageLabel(p.created_at) : '—'}</b></div>
       </div>
+      <div class="tf-row pos-tf-row">${tfBtns}</div>
       <div class="mini-chart" id="pos-chart-${p.id}"></div>
     </div>`;
   }
@@ -168,12 +177,20 @@
       const series = chart.addCandlestickSeries({
         upColor: '#0ecb81', downColor: '#f6465d',
         wickUpColor: '#0ecb81', wickDownColor: '#f6465d', borderVisible: false,
+        // No built-in last-price line/label: the blue Mark price line
+        // below replaces it. With the series' own line left on, the chart
+        // drew TWO current-price indicators — the series' last-value line
+        // (at the kline's last close) and the Mark line (at the live
+        // mark) — and the dot sat off its line. The main trade chart
+        // already does this; the admin chart was the odd one out.
+        priceLineVisible: false, lastValueVisible: false,
       });
-      rec = { chart, series, entryLine: null, liqLine: null, markLine: null, symbol: pos.symbol, klines: [] };
+      rec = { chart, series, entryLine: null, liqLine: null, markLine: null, symbol: pos.symbol, klines: [], tf: posTf(id), pos: null };
       charts.set(String(id), rec);
     }
+    rec.pos = pos; // latest position data: setPosTf re-fetches with this
     try {
-      const raw = await api(`/api/market/klines?symbol=${pos.symbol}&interval=${chartTf}&limit=100`);
+      const raw = await api(`/api/market/klines?symbol=${pos.symbol}&interval=${rec.tf}&limit=100`);
       rec.klines = raw.map((k) => ({
         time: Math.floor(k[0] / 1000),
         open: Number(k[1]), high: Number(k[2]), low: Number(k[3]), close: Number(k[4]),
@@ -206,17 +223,17 @@
     rec.series.update(last);
   }
 
-  // Change the chart timeframe for every live position chart and
-  // re-fetch the candles at the new interval (the cards are rebuilt).
-  function setAdminTf(tf) {
-    if (!ADMIN_TFS.includes(tf) || tf === chartTf) return;
-    chartTf = tf;
-    try { localStorage.setItem('avenra_admin_tf', tf); } catch {}
-    document.querySelectorAll('[data-admin-tf]').forEach((el) => el.classList.toggle('type-on', el.dataset.adminTf === tf));
-    const wrap = el('admin-positions');
-    if (wrap) wrap.dataset.ids = ''; // force the rebuild branch in loadPositions
-    for (const id of [...charts.keys()]) destroyChart(id);
-    loadPositions();
+  // Change the timeframe of ONE position's chart only: the other charts
+  // keep their own interval. Re-fetches just this chart's candles.
+  function setPosTf(id, tf) {
+    if (!ADMIN_TFS.includes(tf)) return;
+    const rec = charts.get(String(id));
+    if (!rec || rec.tf === tf) return;
+    rec.tf = tf;
+    try { localStorage.setItem('avenra_admin_tf_' + id, tf); } catch {}
+    const card = el('admin-positions')?.querySelector(`[data-pos-id="${id}"]`);
+    if (card) card.querySelectorAll('[data-pos-tf]').forEach((b) => b.classList.toggle('active', b.dataset.posTf === tf));
+    if (rec.pos) loadKlinesFor(id, rec.pos);
   }
 
   function destroyChart(id) {
@@ -228,6 +245,12 @@
   }
 
   async function loadPositions() {
+    // Guard against overlapping polls: loadPositions is async (it awaits
+    // the kline fetches), and a second 5s tick starting while the first
+    // is still fetching could interleave setData / updateMiniChart calls
+    // and leave a chart's mark line and last candle on different prices.
+    if (loadPositions.busy) return;
+    loadPositions.busy = true;
     try {
       const d = await api('/api/admin/positions');
       pollCount++;
@@ -284,6 +307,8 @@
       if (wrap && !wrap.querySelector('.pos-card')) {
         wrap.innerHTML = `<p class="empty">${err.message}</p>`;
       }
+    } finally {
+      loadPositions.busy = false;
     }
   }
 
@@ -339,11 +364,15 @@
     if (nav) nav.addEventListener('click', (e) => { e.preventDefault(); open(); });
     const creditBtn = el('admin-credit-btn');
     if (creditBtn) creditBtn.addEventListener('click', credit);
-    // Chart timeframe for the live position charts (the admin's own
-    // choice; the saved interval is restored on load).
-    document.querySelectorAll('[data-admin-tf]').forEach((btn) => {
-      btn.classList.toggle('type-on', btn.dataset.adminTf === chartTf);
-      btn.addEventListener('click', () => setAdminTf(btn.dataset.adminTf));
+    // Per-chart timeframe: one delegated listener on the container, so
+    // it survives the card rebuilds (each card carries its own tf row).
+    const adminPosWrap = el('admin-positions');
+    if (adminPosWrap) adminPosWrap.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-pos-tf]');
+      if (!btn) return;
+      const card = btn.closest('[data-pos-id]');
+      if (!card) return;
+      setPosTf(card.dataset.posId, btn.dataset.posTf);
     });
     window.addEventListener('resize', () => {
       for (const [id, rec] of charts) {
