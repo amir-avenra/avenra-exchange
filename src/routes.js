@@ -461,6 +461,7 @@ function createRouter(store, prices) {
         side: position.side === 'long' ? 'sell' : 'buy',
         price: D(mark).toString(), qty: position.qty,
         fee: fee.toString(), total: closeNotional.toString(),
+        pnl: realized.toString(),
       });
     } catch (err) {
       console.error(`[futures] failed to record close trade for position #${position.id}:`, err.message);
