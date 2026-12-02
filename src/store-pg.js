@@ -150,9 +150,9 @@ function createPgStore(databaseUrl) {
 
     async recordTrade(t) {
       const { rows } = await pool.query(
-        `INSERT INTO trades (uid, symbol, side, price, qty, fee, total)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-        [t.uid, t.symbol, t.side, t.price, t.qty, t.fee, t.total]
+        `INSERT INTO trades (uid, symbol, side, price, qty, fee, total, pnl)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+        [t.uid, t.symbol, t.side, t.price, t.qty, t.fee, t.total, t.pnl == null ? null : t.pnl]
       );
       return rows[0];
     },
