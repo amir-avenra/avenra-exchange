@@ -361,19 +361,45 @@ function createRouter(store, prices) {
     if (!Number.isInteger(leverage) || leverage < 1 || leverage > 50) {
       return res.status(400).json({ error: 'leverage must be an integer 1-50' });
     }
-    const qty = parseAmount(req.body.qty, 'qty');
-    if (!qty) return res.status(400).json({ error: 'qty must be a positive number' });
+    // The client sends the USDT amount the user typed (the TOTAL it is
+    // willing to commit: margin + fee). qty is accepted too for backward
+    // compatibility (smoke test, old clients). When amount is given it
+    // wins: qty is derived from it at the LIVE entry price, so
+    // margin + fee == amount exactly — the order can never be rejected
+    // for a few cents of price movement, or for the fee on top of the
+    // margin (the old failure: a $100 amount needed $100.20 because the
+    // 0.01% taker fee was charged on top of the $100 margin).
+    let amount = null;
+    let qty = null;
+    if (req.body.amount != null && String(req.body.amount).trim() !== '') {
+      amount = parseAmount(req.body.amount, 'amount');
+      if (!amount) return res.status(400).json({ error: 'amount must be a positive number' });
+    }
+    if (req.body.qty != null && String(req.body.qty).trim() !== '') {
+      qty = parseAmount(req.body.qty, 'qty');
+      if (!qty) return res.status(400).json({ error: 'qty must be a positive number' });
+    }
+    if (!amount && !qty) return res.status(400).json({ error: 'amount or qty required' });
 
     let mark = prices.getPrice(symbol);
     if (!mark) mark = await prices.fetchOnce(symbol);
     if (!mark) return res.status(503).json({ error: 'Price unavailable, try again in a moment' });
 
     const entry = D(mark);
-    const notional = qty.mul(entry);
-    const margin = notional.div(leverage);
-    // KCEX taker fee (0.01% of notional) on a market open, debited with
-    // the margin so the position itself still holds exactly `margin`.
-    const fee = notional.mul(FUTURES_TAKER_FEE_RATE);
+    let margin;
+    let fee;
+    if (amount) {
+      // notional = amount / (1/leverage + feeRate) so that
+      // margin (= notional/leverage) + fee (= notional*feeRate) == amount.
+      const notional = amount.div(D(1).div(leverage).plus(FUTURES_TAKER_FEE_RATE));
+      qty = notional.div(entry);
+      margin = notional.div(leverage);
+      fee = notional.mul(FUTURES_TAKER_FEE_RATE);
+    } else {
+      const notional = qty.mul(entry);
+      margin = notional.div(leverage);
+      fee = notional.mul(FUTURES_TAKER_FEE_RATE);
+    }
     await store.ensureAccount(uid);
     // Balance BEFORE the margin is locked, for the admin alert's % figure.
     const before = await store.getBalances(uid);
@@ -423,13 +449,29 @@ function createRouter(store, prices) {
       realized_pnl: realized.toString(),
       closed_at: new Date().toISOString(),
     });
+    // The close is a completed trade: record it so it shows up in Trade
+    // History (with its fee) instead of the position just lingering in
+    // the positions list. The closing side is the opposite of the
+    // position side (a long closes with a sell). A failure to record
+    // history must never fail the close itself.
+    try {
+      const closeNotional = D(position.qty).mul(D(mark));
+      await store.recordTrade({
+        uid, symbol: position.symbol,
+        side: position.side === 'long' ? 'sell' : 'buy',
+        price: D(mark).toString(), qty: position.qty,
+        fee: fee.toString(), total: closeNotional.toString(),
+      });
+    } catch (err) {
+      console.error(`[futures] failed to record close trade for position #${position.id}:`, err.message);
+    }
     tradeEvents.push('futures_close', {
       uid, symbol: position.symbol, side: position.side,
       leverage: position.leverage, qty: position.qty,
       entry_price: position.entry_price, close_price: D(mark).toString(),
       realized_pnl: realized.toString(),
     });
-    res.json({ position: updated, realized_pnl: realized.toString(), balances: await store.getBalances(uid) });
+    res.json({ position: updated, realized_pnl: realized.toString(), fee: fee.toString(), balances: await store.getBalances(uid) });
   }));
 
   router.get('/futures/positions', asyncHandler(async (req, res) => {
