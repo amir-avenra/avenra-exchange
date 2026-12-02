@@ -90,8 +90,33 @@
   }
 
   // ---- live open positions (with a mini live chart each) ------------------
+  // Chart timeframe for the admin's position charts (the admin's own
+  // choice, remembered across reloads). Changing it re-fetches every
+  // position's candles at the new interval.
+  let chartTf = '15m';
+  try { chartTf = localStorage.getItem('avenra_admin_tf') || '15m'; } catch {}
+  const ADMIN_TFS = ['1m', '5m', '15m', '1h', '4h'];
+
+  // Short age label for a position: "45s", "12m", "2h 15m", "3d".
+  function ageLabel(createdAt) {
+    const s = Math.max(0, Math.floor((Date.now() - new Date(createdAt).getTime()) / 1000));
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + 'm';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + 'h ' + (m % 60) + 'm';
+    return Math.floor(h / 24) + 'd';
+  }
+
   function posCardHtml(p) {
     const pnl = Number(p.unrealized_pnl || 0);
+    const margin = Number(p.margin || 0);
+    const roe = margin ? (pnl / margin) * 100 : 0;
+    const mark = Number(p.mark_price || 0);
+    const liq = Number(p.liquidation_price || 0);
+    // Distance from the mark to the liquidation price, as % of the mark:
+    // how much room the position has left before it liquidates.
+    const liqDist = mark && liq ? (p.side === 'long' ? (mark - liq) / mark : (liq - mark) / mark) * 100 : null;
     const sideCls = p.side === 'long' ? 'long' : 'short';
     const who = p.user_name ? `${p.user} <span class="muted">(${p.user_name})</span>` : p.user;
     return `<div class="pos-card" data-pos-id="${p.id}">
@@ -104,9 +129,12 @@
         <div class="pos-num"><span>Entry</span><b>${fmtPrice(p.symbol, p.entry_price)}</b></div>
         <div class="pos-num"><span>Mark</span><b data-mark>${p.mark_price ? fmtPrice(p.symbol, p.mark_price) : '—'}</b></div>
         <div class="pos-num"><span>Liq. price</span><b class="liq">${fmtPrice(p.symbol, p.liquidation_price)}</b></div>
-        <div class="pos-num"><span>Margin</span><b>${fmtUsd(Number(p.margin))}</b></div>
+        <div class="pos-num"><span>Margin</span><b>${fmtUsd(margin)}</b></div>
         <div class="pos-num"><span>Qty</span><b>${fmtQty(p.symbol, p.qty)}</b></div>
         <div class="pos-num"><span>uPnL</span><b data-pnl class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}</b></div>
+        <div class="pos-num"><span>ROE</span><b data-roe class="${roe >= 0 ? 'up' : 'down'}">${roe >= 0 ? '+' : ''}${roe.toFixed(2)}%</b></div>
+        <div class="pos-num"><span>Liq. distance</span><b>${liqDist == null ? '—' : liqDist.toFixed(2) + '%'}</b></div>
+        <div class="pos-num"><span>Open for</span><b>${p.created_at ? ageLabel(p.created_at) : '—'}</b></div>
       </div>
       <div class="mini-chart" id="pos-chart-${p.id}"></div>
     </div>`;
@@ -145,7 +173,7 @@
       charts.set(String(id), rec);
     }
     try {
-      const raw = await api(`/api/market/klines?symbol=${pos.symbol}&interval=15m&limit=100`);
+      const raw = await api(`/api/market/klines?symbol=${pos.symbol}&interval=${chartTf}&limit=100`);
       rec.klines = raw.map((k) => ({
         time: Math.floor(k[0] / 1000),
         open: Number(k[1]), high: Number(k[2]), low: Number(k[3]), close: Number(k[4]),
@@ -176,6 +204,19 @@
     if (mark > last.high) last.high = mark;
     if (mark < last.low) last.low = mark;
     rec.series.update(last);
+  }
+
+  // Change the chart timeframe for every live position chart and
+  // re-fetch the candles at the new interval (the cards are rebuilt).
+  function setAdminTf(tf) {
+    if (!ADMIN_TFS.includes(tf) || tf === chartTf) return;
+    chartTf = tf;
+    try { localStorage.setItem('avenra_admin_tf', tf); } catch {}
+    document.querySelectorAll('[data-admin-tf]').forEach((el) => el.classList.toggle('type-on', el.dataset.adminTf === tf));
+    const wrap = el('admin-positions');
+    if (wrap) wrap.dataset.ids = ''; // force the rebuild branch in loadPositions
+    for (const id of [...charts.keys()]) destroyChart(id);
+    loadPositions();
   }
 
   function destroyChart(id) {
@@ -215,10 +256,17 @@
             const markEl = card.querySelector('[data-mark]');
             if (markEl) markEl.textContent = p.mark_price ? fmtPrice(p.symbol, p.mark_price) : '—';
             const pnlEl = card.querySelector('[data-pnl]');
+            const pnl = Number(p.unrealized_pnl || 0);
             if (pnlEl) {
-              const pnl = Number(p.unrealized_pnl || 0);
               pnlEl.textContent = `${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}`;
               pnlEl.className = pnl >= 0 ? 'up' : 'down';
+            }
+            const roeEl = card.querySelector('[data-roe]');
+            if (roeEl) {
+              const margin = Number(p.margin || 0);
+              const roe = margin ? (pnl / margin) * 100 : 0;
+              roeEl.textContent = `${roe >= 0 ? '+' : ''}${roe.toFixed(2)}%`;
+              roeEl.className = roe >= 0 ? 'up' : 'down';
             }
           }
           updateMiniChart(String(p.id), p);
@@ -291,6 +339,12 @@
     if (nav) nav.addEventListener('click', (e) => { e.preventDefault(); open(); });
     const creditBtn = el('admin-credit-btn');
     if (creditBtn) creditBtn.addEventListener('click', credit);
+    // Chart timeframe for the live position charts (the admin's own
+    // choice; the saved interval is restored on load).
+    document.querySelectorAll('[data-admin-tf]').forEach((btn) => {
+      btn.classList.toggle('type-on', btn.dataset.adminTf === chartTf);
+      btn.addEventListener('click', () => setAdminTf(btn.dataset.adminTf));
+    });
     window.addEventListener('resize', () => {
       for (const [id, rec] of charts) {
         const host = el('pos-chart-' + id);
