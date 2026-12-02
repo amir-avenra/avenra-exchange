@@ -311,11 +311,17 @@ main > .panel { margin: 12px 12px 0; }
 .submit.sell, .submit.short { background: var(--red); color: #fff; }
 .submit:disabled { opacity: .5; cursor: default; }
 
-/* ---- tables ---- */
+/* ---- tables ----
+   Cells never wrap and numbers use tabular figures, so every column
+   lines up with its header and with the rows above/below it (the old
+   wrapping headers — "uPnL (ROE)" on two lines — made the tables look
+   crooked). The wide 8-column positions table is gone: live positions
+   are cards now (see refreshPositions), so no table is wider than the
+   phone screen anymore. */
 .panel { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-th { color: var(--muted); text-align: right; font-weight: 500; padding: 5px 6px; border-bottom: 1px solid var(--border); }
-td { padding: 5px 6px; text-align: right; border-bottom: 1px solid #1e2329; }
+th { color: var(--muted); text-align: right; font-weight: 500; padding: 5px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; font-variant-numeric: tabular-nums; }
+td { padding: 5px 6px; text-align: right; border-bottom: 1px solid #1e2329; white-space: nowrap; font-variant-numeric: tabular-nums; }
 th:first-child, td:first-child { text-align: left; }
 .num-up { color: var(--green); }
 .num-down { color: var(--red); }
