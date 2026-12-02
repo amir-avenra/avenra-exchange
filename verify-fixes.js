@@ -4,6 +4,7 @@
 //      (the old bug: $100 amount needed $100.20 because the fee was on top)
 //   2. margin + fee == amount exactly
 //   3. close records a trade (side/fee) and the position leaves `open`
+//   4. the close trade carries its realized PnL (Trade History PnL column)
 const crypto = require('crypto');
 const BASE = 'http://localhost:3101';
 const BOT_TOKEN = 'test-bot-token-for-smoke-tests-only';
@@ -65,6 +66,9 @@ function check(name, cond, extra = '') {
   check('close recorded in Trade History (side sell, with fee)', !!closeTrade && Number(closeTrade.fee) > 0, JSON.stringify(trades.trades[0]));
   // The fee in history matches the fee returned by the close call.
   check('history fee == close fee', !!closeTrade && Math.abs(Number(closeTrade.fee) - Number(closed.fee)) < 0.0001, `history=${closeTrade && closeTrade.fee} close=${closed.fee}`);
+  // --- Fix 4 (this round): the close trade carries the position's
+  // realized PnL, so Trade History can show it.
+  check('history trade has pnl == realized_pnl', !!closeTrade && closeTrade.pnl != null && Math.abs(Number(closeTrade.pnl) - Number(closed.realized_pnl)) < 0.0001, `history pnl=${closeTrade && closeTrade.pnl} realized=${closed.realized_pnl}`);
 
   // --- Fix 3 (qty path, backward compat): old clients sending only qty still work.
   await api('/api/admin/credit', { id: 999, name: 'Admin', method: 'POST', body: JSON.stringify({ uid: '888', asset: 'USDT', amount: '1000' }) });
