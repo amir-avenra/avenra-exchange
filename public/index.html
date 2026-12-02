@@ -247,8 +247,8 @@
   <div class="panel">
     <h3>Trade History</h3>
     <table>
-      <thead><tr><th>Time</th><th>Side</th><th>Price</th><th>Qty</th><th>Fee</th></tr></thead>
-      <tbody id="trade-history-body"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+      <thead><tr><th>Time</th><th>Side</th><th>Price</th><th>Qty</th><th>Fee</th><th>PnL</th></tr></thead>
+      <tbody id="trade-history-body"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
     </table>
   </div>
 
@@ -265,13 +265,6 @@
     <div class="panel">
       <h3>Open Positions — Live</h3>
       <p class="muted" style="margin:0 0 8px;">Every open position with its live chart. Trade reports arrive as Telegram messages.</p>
-      <div class="pct-row" id="admin-tf-row">
-        <button data-admin-tf="1m">1m</button>
-        <button data-admin-tf="5m">5m</button>
-        <button data-admin-tf="15m" class="type-on">15m</button>
-        <button data-admin-tf="1h">1h</button>
-        <button data-admin-tf="4h">4h</button>
-      </div>
       <div id="admin-positions"><p class="empty">Loading…</p></div>
     </div>
     <div class="panel">
