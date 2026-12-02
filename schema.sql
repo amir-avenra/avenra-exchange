@@ -44,8 +44,12 @@ CREATE TABLE IF NOT EXISTS trades (
   qty        NUMERIC(36, 18) NOT NULL,
   fee        NUMERIC(36, 18) NOT NULL DEFAULT 0,
   total      NUMERIC(36, 18) NOT NULL, -- qty * price (before fee)
+  pnl        NUMERIC(36, 18),          -- realized PnL (futures close/liquidation; NULL for spot fills)
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- The trades table already exists on the live server (created before the
+-- pnl column), so CREATE TABLE IF NOT EXISTS alone would never add it.
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS pnl NUMERIC(36, 18);
 CREATE INDEX IF NOT EXISTS idx_trades_uid ON trades (uid);
 
 CREATE TABLE IF NOT EXISTS futures_positions (
