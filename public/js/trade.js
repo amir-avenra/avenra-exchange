@@ -1090,14 +1090,24 @@
     const base = BASE_OF[state.symbol];
     const qty = Number(document.getElementById('fut-qty').value || 0);
     const mark = state.lastPrice || 0;
+    // The USDT amount the user types is the TOTAL it commits (margin +
+    // fee). margin = notional/leverage, fee = 0.01% of notional, and
+    // margin + fee == amount. The round-trip fee is what the open AND
+    // the close cost together (2 x the open fee).
     const margin = mark && qty ? (qty * mark) / state.leverage : 0;
+    const openFee = mark && qty ? qty * mark * 0.0001 : 0; // KCEX taker 0.01%
+    const total = margin + openFee;
     const liq = liqPreview(state.futSide, mark, state.leverage);
     const availEl = document.getElementById('fut-available');
     if (availEl) availEl.textContent = `Available: ${fmtNum(Number(state.balances.USDT || 0), 2)} USDT`;
     const marginEl = document.getElementById('fut-margin');
     if (marginEl) marginEl.textContent = margin ? fmtUsd(margin) : '—';
     const feeEl = document.getElementById('fut-fee');
-    if (feeEl) feeEl.textContent = (mark && qty) ? fmtUsd(qty * mark * 0.0001) : '—'; // KCEX taker 0.01%
+    if (feeEl) feeEl.textContent = openFee ? fmtUsd(openFee) : '—';
+    const feeRtEl = document.getElementById('fut-fee-rt');
+    if (feeRtEl) feeRtEl.textContent = openFee ? fmtUsd(openFee * 2) : '—';
+    const totalEl = document.getElementById('fut-total');
+    if (totalEl) totalEl.textContent = total ? fmtUsd(total) : '—';
     const liqEl = document.getElementById('fut-liq');
     if (liqEl) liqEl.textContent = liq ? fmtPrice(state.symbol, liq) : '—';
     const entryEl = document.getElementById('fut-entry');
@@ -1109,15 +1119,19 @@
     }
   }
 
-  // USDT amount (margin) <-> quantity, two-way sync (futures):
-  // qty = amount * leverage / mark; amount = qty * mark / leverage.
+  // USDT amount (total cost: margin + fee) <-> quantity, two-way sync
+  // (futures): qty = amount / (mark * (1/leverage + 0.0001));
+  // amount = qty * mark * (1/leverage + 0.0001). The 0.0001 is the KCEX
+  // taker fee, so the amount the user types is exactly what leaves the
+  // wallet — no "insufficient balance" surprise for the fee on top.
+  const FUT_FEE_RATE = 0.0001;
   let futSyncing = false;
   function syncFutFromUsdt() {
     if (futSyncing) return; futSyncing = true;
     const amount = Number(document.getElementById('fut-usdt').value || 0);
     const mark = state.lastPrice || 0;
     const qtyEl = document.getElementById('fut-qty');
-    if (mark && amount > 0) qtyEl.value = ((amount * state.leverage) / mark).toFixed(6);
+    if (mark && amount > 0) qtyEl.value = (amount / (mark * (1 / state.leverage + FUT_FEE_RATE))).toFixed(6);
     else if (!amount) qtyEl.value = '';
     updateFuturesPreview();
     futSyncing = false;
@@ -1127,10 +1141,24 @@
     const qty = Number(document.getElementById('fut-qty').value || 0);
     const mark = state.lastPrice || 0;
     const usdtEl = document.getElementById('fut-usdt');
-    if (mark && qty > 0) usdtEl.value = ((qty * mark) / state.leverage).toFixed(2);
+    if (mark && qty > 0) usdtEl.value = (qty * mark * (1 / state.leverage + FUT_FEE_RATE)).toFixed(2);
     else if (!qty) usdtEl.value = '';
     updateFuturesPreview();
     futSyncing = false;
+  }
+
+  // Percentage of the available USDT balance to commit to the position.
+  // Sets the amount field (which is the total cost, margin + fee) and
+  // shows which % that is and how many dollars it is.
+  function setFutPct(pct) {
+    const avail = Number(state.balances.USDT || 0);
+    const amount = avail * pct;
+    const usdtEl = document.getElementById('fut-usdt');
+    usdtEl.value = amount > 0 ? amount.toFixed(2) : '';
+    document.querySelectorAll('[data-fut-pct]').forEach((el) => el.classList.toggle('type-on', Number(el.dataset.futPct) === Math.round(pct * 100)));
+    const infoEl = document.getElementById('fut-pct-info');
+    if (infoEl) infoEl.textContent = amount > 0 ? `${Math.round(pct * 100)}% of available = ${fmtUsd(amount)}` : '';
+    syncFutFromUsdt();
   }
 
   function setFutSide(side) {
@@ -1149,18 +1177,27 @@
   }
 
   async function submitFutures() {
+    const amount = document.getElementById('fut-usdt').value.trim();
     const qty = document.getElementById('fut-qty').value.trim();
+    if (!amount || Number(amount) <= 0) return toast('Enter an amount', 'err');
     if (!qty || Number(qty) <= 0) return toast('Enter a quantity', 'err');
     const btn = document.getElementById('fut-submit');
     btn.disabled = true;
     try {
+      // Send the USDT amount (total cost, margin + fee): the server
+      // derives the qty from it at the live entry price, so the order
+      // can never fail for a few cents of fee or price movement.
       const data = await api('/api/futures/open', {
         method: 'POST',
-        body: JSON.stringify({ symbol: state.symbol, side: state.futSide, leverage: state.leverage, qty }),
+        body: JSON.stringify({ symbol: state.symbol, side: state.futSide, leverage: state.leverage, amount, qty }),
       });
-      toast(`Position opened @ ${fmtPrice(state.symbol, data.position.entry_price)}`);
+      const openFee = Number(amount) - Number(data.position.margin || 0);
+      toast(`Position opened @ ${fmtPrice(state.symbol, data.position.entry_price)} · fee ${fmtUsd(openFee)}`);
       document.getElementById('fut-qty').value = '';
       document.getElementById('fut-usdt').value = '';
+      const infoEl = document.getElementById('fut-pct-info');
+      if (infoEl) infoEl.textContent = '';
+      document.querySelectorAll('[data-fut-pct]').forEach((el) => el.classList.remove('type-on'));
       await refreshBalances();
       await refreshPositions();
     } catch (err) {
@@ -1208,42 +1245,45 @@
         (s, p) => s + Number(p.margin || 0) + Number(p.unrealized_pnl || 0), 0);
       renderBalances();
       refreshPositionOverlay();
-      const el = document.getElementById('positions-body');
-      const rows = [];
-      for (const p of data.open) {
+      // Live positions as aligned cards (one card per position, numbers
+      // in a fixed 3-column grid): an 8-column table never fits a phone
+      // screen, so Pair/Side were cut off the left edge. Closed
+      // positions are NOT rendered here anymore — a close records a
+      // trade, so the position leaves this list and shows up in Trade
+      // History instead (see /api/futures/close + refreshTrades).
+      const el = document.getElementById('positions-list');
+      const open = data.open || [];
+      if (!open.length) {
+        el.innerHTML = `<p class="empty">No positions yet</p>`;
+        return;
+      }
+      el.innerHTML = open.map((p) => {
         const pnl = Number(p.unrealized_pnl || 0);
         const roe = Number(p.roe || 0);
-        rows.push(`<tr>
-          <td>${p.symbol}</td>
-          <td class="${p.side === 'long' ? 'num-up' : 'num-down'}">${p.side.toUpperCase()} ${p.leverage}x</td>
-          <td>${fmtPrice(p.symbol, p.entry_price)}</td>
-          <td>${p.mark_price ? fmtPrice(p.symbol, p.mark_price) : '—'}</td>
-          <td>${fmtPrice(p.symbol, p.liquidation_price)}</td>
-          <td>${fmtQty(p.symbol, p.qty)}</td>
-          <td class="${pnl >= 0 ? 'num-up' : 'num-down'}">${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)} (${roe >= 0 ? '+' : ''}${roe.toFixed(2)}%)</td>
-          <td><button class="mini-btn" data-close-pos="${p.id}">Close</button></td>
-        </tr>`);
-      }
-      for (const p of data.closed) {
-        const pnl = Number(p.realized_pnl || 0);
-        rows.push(`<tr>
-          <td>${p.symbol}</td>
-          <td>${p.side.toUpperCase()} ${p.leverage}x</td>
-          <td>${fmtPrice(p.symbol, p.entry_price)}</td>
-          <td>—</td>
-          <td>${fmtPrice(p.symbol, p.liquidation_price)}</td>
-          <td>${fmtQty(p.symbol, p.qty)}</td>
-          <td class="${pnl >= 0 ? 'num-up' : 'num-down'}">${p.status === 'liquidated' ? 'LIQ ' : ''}${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}</td>
-          <td>${p.status}</td>
-        </tr>`);
-      }
-      el.innerHTML = rows.length ? rows.join('') : `<tr><td colspan="8" class="empty">No positions yet</td></tr>`;
+        return `<div class="pos-card" data-pos-id="${p.id}">
+          <div class="pos-head">
+            <div class="pos-who"><b>${p.symbol.replace('USDT', '/USDT')}</b></div>
+            <span class="side-badge ${p.side === 'long' ? 'long' : 'short'}">${p.side.toUpperCase()} ${p.leverage}x</span>
+            <button class="mini-btn" data-close-pos="${p.id}">Close</button>
+          </div>
+          <div class="pos-nums">
+            <div class="pos-num"><span>Entry</span><b>${fmtPrice(p.symbol, p.entry_price)}</b></div>
+            <div class="pos-num"><span>Mark</span><b>${p.mark_price ? fmtPrice(p.symbol, p.mark_price) : '—'}</b></div>
+            <div class="pos-num"><span>Liq. price</span><b class="liq">${fmtPrice(p.symbol, p.liquidation_price)}</b></div>
+            <div class="pos-num"><span>Qty</span><b>${fmtQty(p.symbol, p.qty)}</b></div>
+            <div class="pos-num"><span>uPnL</span><b class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}</b></div>
+            <div class="pos-num"><span>ROE</span><b class="${roe >= 0 ? 'up' : 'down'}">${roe >= 0 ? '+' : ''}${roe.toFixed(2)}%</b></div>
+          </div>
+        </div>`;
+      }).join('');
       el.querySelectorAll('[data-close-pos]').forEach((btn) => btn.addEventListener('click', async () => {
         try {
           const data2 = await api('/api/futures/close', { method: 'POST', body: JSON.stringify({ positionId: Number(btn.dataset.closePos) }) });
-          toast(`Closed. Realized PnL ${fmtUsd(data2.realized_pnl)}`);
+          const fee = data2.fee != null ? Number(data2.fee) : 0;
+          toast(`Closed. Realized PnL ${fmtUsd(data2.realized_pnl)} (fee ${fmtUsd(fee)})`);
           await refreshBalances();
           await refreshPositions();
+          await refreshTrades(); // the close is now a trade: show it in history at once
         } catch (err) { toast(err.message, 'err'); }
       }));
     } catch { /* ignore transient */ }
@@ -1316,8 +1356,15 @@
     document.getElementById('fut-short-btn').addEventListener('click', () => setFutSide('short'));
     document.querySelectorAll('.lev-btn').forEach((el) => el.addEventListener('click', () => setLeverage(Number(el.dataset.lev))));
     document.getElementById('fut-lev-range').addEventListener('input', (e) => setLeverage(Number(e.target.value)));
+    document.querySelectorAll('[data-fut-pct]').forEach((btn) => btn.addEventListener('click', () => setFutPct(Number(btn.dataset.futPct) / 100)));
     document.getElementById('fut-qty').addEventListener('input', syncFutFromQty);
-    document.getElementById('fut-usdt').addEventListener('input', syncFutFromUsdt);
+    document.getElementById('fut-usdt').addEventListener('input', () => {
+      // Hand-typed amount: clear the % highlight (it no longer matches a preset).
+      document.querySelectorAll('[data-fut-pct]').forEach((el) => el.classList.remove('type-on'));
+      const infoEl = document.getElementById('fut-pct-info');
+      if (infoEl) infoEl.textContent = '';
+      syncFutFromUsdt();
+    });
     document.getElementById('fut-submit').addEventListener('click', submitFutures);
     document.getElementById('fs-btn').addEventListener('click', toggleFullscreen);
     document.getElementById('fs-exit').addEventListener('click', exitFullscreen);
