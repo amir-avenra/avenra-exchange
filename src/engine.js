@@ -86,6 +86,7 @@ async function checkLiquidations(store, prices) {
         side: pos.side === 'long' ? 'sell' : 'buy',
         price: pos.liquidation_price, qty: pos.qty,
         fee: fee.toString(), total: qty.mul(D(pos.liquidation_price)).toString(),
+        pnl: pnl.minus(fee).toString(),
       });
       tradeEvents.push('futures_liquidated', {
         uid: pos.uid, symbol: pos.symbol, side: pos.side,
