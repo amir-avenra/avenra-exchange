@@ -4,7 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Wallet — Crypto Exchange</title>
+<meta name="theme-color" content="#080b0e">
+<meta name="color-scheme" content="dark">
 <link rel="stylesheet" href="/css/style.css?v=__APP_VERSION__">
+<link rel="stylesheet" href="/css/polish.css?v=__APP_VERSION__">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -31,12 +34,19 @@
     <div style="color:var(--muted);font-size:12px;">Values use live Binance prices</div>
   </div>
 
+  <div class="panel alloc hidden" id="wallet-alloc" style="margin:12px 12px 0;"><h3>Allocation</h3><div class="alloc-bar"></div><div class="alloc-legend"></div></div>
+
   <div class="panel" style="margin:12px 12px 0;">
     <h3>Balances</h3>
     <table class="wallet-table">
       <thead><tr><th>Asset</th><th>Balance</th><th>Price</th><th>Value (USDT)</th></tr></thead>
       <tbody id="wallet-body"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
     </table>
+  </div>
+  <div class="panel" style="margin:12px 12px 0;">
+    <h3>History</h3>
+    <div class="chip-row" id="ledger-filter"><button class="chip active" data-a="">All</button><button class="chip" data-a="USDT">USDT</button><button class="chip" data-a="BTC">BTC</button><button class="chip" data-a="ETH">ETH</button></div>
+    <div id="ledger-list"><p class="empty">Loading…</p></div>
   </div>
   <p class="note">Balances are credited by the admin.</p>
 </main>
@@ -68,6 +78,7 @@
 <div id="toast"></div>
 
 <script src="/js/common.js?v=__APP_VERSION__"></script>
+<script src="/js/polish.js?v=__APP_VERSION__"></script>
 <script src="/js/wallet.js?v=__APP_VERSION__"></script>
 </body>
 </html>
