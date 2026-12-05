@@ -9,6 +9,10 @@ function createMemoryStore() {
   const orders = new Map(); // id -> order
   const trades = []; // array, newest last
   const positions = new Map(); // id -> position
+  const audits = [];
+  const ledger = [];
+  const snaps = new Map(); // uid -> [{t, v}]
+  const extra = {};
   let orderSeq = 1;
   let tradeSeq = 1;
   let positionSeq = 1;
@@ -20,7 +24,205 @@ function createMemoryStore() {
     return balances.get(uid);
   }
 
-  return {
+  const insufficient = (asset) => Object.assign(new Error(`Insufficient ${asset} balance`), { code: 'INSUFFICIENT', asset });
+
+  // Synchronous record creators: the atomic operations below must not yield
+  // (`await`) between checking funds and applying the change.
+  function newOrder(o) {
+    const id = orderSeq++;
+    const order = {
+      id,
+      uid: o.uid,
+      symbol: o.symbol,
+      side: o.side,
+      type: o.type,
+      price: o.price ?? null,
+      qty: o.qty,
+      filled_qty: '0',
+      status: 'open',
+      locked_asset: o.locked_asset ?? null,
+      locked_amount: o.locked_amount ?? null,
+      created_at: now(),
+      updated_at: now(),
+    };
+    orders.set(id, order);
+    return { ...order };
+  }
+  function newPosition(p) {
+    const id = positionSeq++;
+    const pos = {
+      id,
+      uid: p.uid,
+      symbol: p.symbol,
+      side: p.side,
+      leverage: p.leverage,
+      entry_price: p.entry_price,
+      qty: p.qty,
+      margin: p.margin,
+      liquidation_price: p.liquidation_price,
+      tp_price: p.tp_price ?? null,
+      sl_price: p.sl_price ?? null,
+      close_reason: null,
+      status: 'open',
+      realized_pnl: null,
+      created_at: now(),
+      closed_at: null,
+    };
+    positions.set(id, pos);
+    return { ...pos };
+  }
+
+  // ---- atomic operations -------------------------------------------------
+  // Each of these is ONE all-or-nothing unit (the Postgres store runs the
+  // same unit in a single transaction). No `await` appears between the
+  // check and the write, so they are atomic in this single-threaded store too.
+  // Every balance change is also written to the ledger (kind + ref).
+
+  // Apply a balance change + ledger row. Callers validate funds first.
+  function mv(uid, asset, delta, kind, ref) {
+    const m = balMap(uid);
+    const next = D(m.get(asset) || '0').plus(delta);
+    m.set(asset, next.toString());
+    ledger.push({ id: ledger.length + 1, uid, asset, delta: D(delta).toString(), balance_after: next.toString(), kind, ref: ref == null ? null : String(ref), created_at: now() });
+    return next;
+  }
+  const has = (uid, asset, need) => D(balMap(uid).get(asset) || '0').gte(need);
+
+  function _trade(t) {
+    const id = tradeSeq++;
+    const trade = { id, pnl: null, ...t, created_at: now() };
+    trades.push(trade);
+    return { ...trade };
+  }
+  async function marketSpot({ uid, symbol, side, base, qty, price, fee, total }) {
+    const debitAsset = side === 'buy' ? 'USDT' : base;
+    const debit = side === 'buy' ? D(total).plus(fee) : D(qty);
+    if (!has(uid, debitAsset, debit)) throw insufficient(debitAsset);
+    const trade = _trade({ uid, symbol, side, price, qty, fee, total });
+    mv(uid, debitAsset, debit.neg(), side === 'buy' ? 'spot_buy' : 'spot_sell', trade.id);
+    if (side === 'buy') mv(uid, base, D(qty), 'spot_buy', trade.id);
+    else mv(uid, 'USDT', D(total).minus(fee), 'spot_sell', trade.id);
+    return trade;
+  }
+
+  async function placeLimitOrder({ uid, symbol, side, price, qty, lockAsset, lockAmount }) {
+    if (!has(uid, lockAsset, lockAmount)) throw insufficient(lockAsset);
+    const order = newOrder({
+      uid, symbol, side, type: 'limit', price, qty,
+      locked_asset: lockAsset, locked_amount: String(lockAmount),
+    });
+    mv(uid, lockAsset, D(lockAmount).neg(), 'limit_lock', order.id);
+    return order;
+  }
+
+  // Fill an OPEN limit order exactly once. Returns the trade, or null when
+  // the order was already filled/cancelled by someone else.
+  async function fillLimitOrder(id, { creditAsset, creditAmount, trade }) {
+    const o = orders.get(Number(id));
+    if (!o || o.status !== 'open') return null;
+    o.status = 'filled';
+    o.filled_qty = o.qty;
+    o.updated_at = now();
+    mv(o.uid, creditAsset, D(creditAmount), 'limit_fill', o.id);
+    return _trade({ uid: o.uid, ...trade });
+  }
+
+  // Cancel an OPEN order and refund what it locked. null = not open.
+  async function cancelSpotOrder(uid, id) {
+    const o = orders.get(Number(id));
+    if (!o || o.uid !== uid || o.status !== 'open') return null;
+    o.status = 'cancelled';
+    o.updated_at = now();
+    if (o.locked_asset && o.locked_amount) mv(uid, o.locked_asset, D(o.locked_amount), 'limit_refund', o.id);
+    return { ...o };
+  }
+
+  async function openFutures({ cost, ...p }) {
+    if (!has(p.uid, 'USDT', cost)) throw insufficient('USDT');
+    const pos = newPosition(p);
+    mv(p.uid, 'USDT', D(cost).neg(), 'futures_open', pos.id);
+    return pos;
+  }
+
+  // Set / clear take-profit and stop-loss on an OPEN position (null clears).
+  async function setProtection(uid, id, tp, sl) {
+    const p = positions.get(Number(id));
+    if (!p || p.uid !== uid || p.status !== 'open') return null;
+    p.tp_price = tp == null ? null : String(tp);
+    p.sl_price = sl == null ? null : String(sl);
+    return { ...p };
+  }
+
+  // Close/liquidate an OPEN position exactly once; credits the trader and
+  // records the closing trade. Returns { position, trade } or null.
+  async function settlePosition(id, { uid, status, reason, credit, realized, trade }) {
+    const p = positions.get(Number(id));
+    if (!p || p.status !== 'open' || (uid && p.uid !== uid)) return null;
+    p.status = status;
+    p.close_reason = reason || status;
+    p.realized_pnl = String(realized);
+    p.closed_at = now();
+    if (D(credit).gt(0)) mv(p.uid, 'USDT', D(credit), status === 'liquidated' ? 'liquidation' : 'futures_close', p.id);
+    const t = _trade({ uid: p.uid, ...trade });
+    return { position: { ...p }, trade: t };
+  }
+
+  async function adminCredit(uid, asset, amount, actor) {
+    await store.ensureAccount(uid);
+    const balance = mv(uid, asset, D(amount), 'admin_credit', actor || null);
+    // Audit recorded in the same call as the credit (mirrors store-pg,
+    // where it is in the same transaction): no window where the money moved
+    // but the audit is missing.
+    audit(actor, 'credit', { uid, asset, amount: D(amount).toString(), balance });
+    return (balMap(uid).get(asset));
+  }
+
+  async function getLedger(uid, limit = 50, asset) {
+    return ledger.filter((l) => l.uid === uid && (!asset || l.asset === asset)).slice(-limit).reverse().map((l) => ({ ...l }));
+  }
+
+  async function snapshotIfDue(uid, value, minGapMs = 300000) {
+    const list = snaps.get(uid) || [];
+    const last = list[list.length - 1];
+    if (last && Date.now() - last.t < minGapMs) return false;
+    list.push({ t: Date.now(), v: String(value) });
+    if (list.length > 5000) list.shift();
+    snaps.set(uid, list);
+    return true;
+  }
+  async function getSnapshots(uid, sinceMs) {
+    return (snaps.get(uid) || []).filter((x) => x.t >= sinceMs).map((x) => ({ ts: new Date(x.t).toISOString(), value: x.v }));
+  }
+
+  async function listUsersSummary(limit = 500) {
+    const out = [];
+    for (const a of [...accounts.values()].sort((x, y) => (x.created_at < y.created_at ? 1 : -1)).slice(0, limit)) {
+      out.push({
+        uid: a.uid, created_at: a.created_at,
+        balances: await store.getBalances(a.uid),
+        open_positions: [...positions.values()].filter((p) => p.status === 'open' && p.uid === a.uid).length,
+        trades: trades.filter((t) => t.uid === a.uid).length,
+      });
+    }
+    return out;
+  }
+
+  async function overview() {
+    let total = D(0);
+    for (const m of balances.values()) if (m.get('USDT')) total = total.plus(m.get('USDT'));
+    return {
+      users: accounts.size,
+      total_usdt_balances: total.toString(),
+      open_positions: [...positions.values()].filter((p) => p.status === 'open').length,
+      total_trades: trades.length,
+    };
+  }
+
+  async function audit(actor, action, detail) { audits.push({ at: now(), actor, action, detail }); if (audits.length > 500) audits.shift(); }
+  Object.assign(extra, { marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, audit, async ping() { return true; }, async close() {} });
+
+
+  const store = {
     mode: 'memory',
     async init() { /* nothing to do */ },
 
@@ -49,41 +251,12 @@ function createMemoryStore() {
 
     // delta is a decimal string, may be negative. Throws if result < 0.
     async adjustBalance(uid, asset, delta) {
-      const m = balMap(uid);
-      const cur = D(m.get(asset) || '0');
-      const next = cur.plus(D(delta));
-      if (next.isNegative()) {
-        throw new Error(`Insufficient ${asset} balance`);
-      }
-      m.set(asset, next.toString());
-      return next.toString();
+      if (!has(uid, asset, D(delta).isNegative() ? D(delta).neg() : 0)) throw insufficient(asset);
+      return mv(uid, asset, D(delta), 'adjust').toString();
     },
 
-    async setBalance(uid, asset, amount) {
-      balMap(uid).set(asset, D(amount).toString());
-      return D(amount).toString();
-    },
 
-    async createSpotOrder(o) {
-      const id = orderSeq++;
-      const order = {
-        id,
-        uid: o.uid,
-        symbol: o.symbol,
-        side: o.side,
-        type: o.type,
-        price: o.price ?? null,
-        qty: o.qty,
-        filled_qty: '0',
-        status: 'open',
-        locked_asset: o.locked_asset ?? null,
-        locked_amount: o.locked_amount ?? null,
-        created_at: now(),
-        updated_at: now(),
-      };
-      orders.set(id, order);
-      return { ...order };
-    },
+    async createSpotOrder(o) { return newOrder(o); },
 
     async getSpotOrder(id) {
       const o = orders.get(Number(id));
@@ -104,13 +277,6 @@ function createMemoryStore() {
         .map((o) => ({ ...o }));
     },
 
-    async updateSpotOrder(id, patch) {
-      const o = orders.get(Number(id));
-      if (!o) return null;
-      Object.assign(o, patch, { updated_at: now() });
-      return { ...o };
-    },
-
     async recordTrade(t) {
       const id = tradeSeq++;
       const trade = { id, ...t, created_at: now() };
@@ -126,26 +292,7 @@ function createMemoryStore() {
         .map((t) => ({ ...t }));
     },
 
-    async createPosition(p) {
-      const id = positionSeq++;
-      const pos = {
-        id,
-        uid: p.uid,
-        symbol: p.symbol,
-        side: p.side,
-        leverage: p.leverage,
-        entry_price: p.entry_price,
-        qty: p.qty,
-        margin: p.margin,
-        liquidation_price: p.liquidation_price,
-        status: 'open',
-        realized_pnl: null,
-        created_at: now(),
-        closed_at: null,
-      };
-      positions.set(id, pos);
-      return { ...pos };
-    },
+    async createPosition(p) { return newPosition(p); },
 
     async getPosition(id) {
       const p = positions.get(Number(id));
@@ -172,14 +319,8 @@ function createMemoryStore() {
         .filter((p) => p.status === 'open')
         .map((p) => ({ ...p }));
     },
-
-    async updatePosition(id, patch) {
-      const p = positions.get(Number(id));
-      if (!p) return null;
-      Object.assign(p, patch);
-      return { ...p };
-    },
   };
+  return Object.assign(store, extra);
 }
 
 module.exports = createMemoryStore;
