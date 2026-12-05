@@ -16,7 +16,7 @@ const DEFAULT_MINI_APP_URL = 'https://obligations-devon-kills-patterns.trycloudf
 // The welcome text + keyboard. Kept as a pure function so tests can check
 // it without touching the network.
 function buildStartMessage(miniAppUrl) {
-  const url = (miniAppUrl || DEFAULT_MINI_APP_URL).trim();
+  const url = (miniAppUrl || process.env.RENDER_EXTERNAL_URL || DEFAULT_MINI_APP_URL).trim();
   const text =
     '👋 به صرافی AVENRA خوش اومدی!\n\n' +
     'اینجا می‌تونی اسپات و فیوچرز معامله کنی، با قیمت‌های زنده‌ی بازار.\n\n' +
@@ -86,7 +86,7 @@ function startBot() {
     console.log('[bot] TELEGRAM_BOT_TOKEN not set — /start welcome disabled');
     return;
   }
-  const miniAppUrl = process.env.TELEGRAM_MINI_APP_URL || DEFAULT_MINI_APP_URL;
+  const miniAppUrl = process.env.TELEGRAM_MINI_APP_URL || process.env.RENDER_EXTERNAL_URL || DEFAULT_MINI_APP_URL;
   console.log(`[bot] starting /start welcome (mini app: ${miniAppUrl})`);
   runBotLoop(token, miniAppUrl).catch((err) => {
     console.error('[bot] loop crashed (will not restart automatically):', err.message);
@@ -130,7 +130,8 @@ function formatTradeAlert(ev) {
   }
   if (ev.type === 'futures_close') {
     const pnl = Number(ev.realized_pnl || 0);
-    return `🔔 بسته‌شدن معامله — فیوچرز\n👤 ${who}\n📉 ${sym} · ${side} ${ev.leverage}x\n` +
+    const why = ev.reason === 'tp' ? ' (حد سود ✅)' : ev.reason === 'sl' ? ' (حد ضرر 🛑)' : '';
+    return `🔔 بسته‌شدن معامله — فیوچرز${why}\n👤 ${who}\n📉 ${sym} · ${side} ${ev.leverage}x\n` +
       `🎯 ورود: ${fmtAlertNum(ev.entry_price)} ← خروج: ${fmtAlertNum(ev.close_price)}\n` +
       `💵 سود/زیان: ${pnl >= 0 ? '+' : ''}$${fmtAlertNum(pnl)}`;
   }
