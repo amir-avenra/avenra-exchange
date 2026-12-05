@@ -60,6 +60,13 @@
         total += Number(p.margin || 0) + Number(p.unrealized_pnl || 0);
       }
       el('home-total-value').textContent = fmtUsd(total);
+      if (window.Polish) window.Polish.loadHistory();
+      if (window.Polish) {
+        const items = ASSETS.map((a) => ({ asset: a, value: Number((account.balances || {})[a] || 0) * (a === 'USDT' ? 1 : Number(prices[a + 'USDT'] || 0)) }));
+        const inPos = (positions.open || []).reduce((s, p) => s + Number(p.margin || 0) + Number(p.unrealized_pnl || 0), 0);
+        items[0].value += inPos; // margin in open futures positions is still the user's USDT
+        window.Polish.allocation('home-alloc', items);
+      }
       const today = new Date().toDateString();
       let pnl = 0;
       for (const p of positions.closed || []) {
@@ -163,6 +170,7 @@
         showView(b.dataset.view, b.dataset.mode || undefined);
       });
     });
+    document.querySelectorAll('.quick [data-go]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); showView('trade', a.dataset.go); }));
     const avatar = el('profile-avatar');
     if (avatar) avatar.addEventListener('click', () => showView('profile'));
     const tgid = el('profile-tgid');
