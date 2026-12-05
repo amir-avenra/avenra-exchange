@@ -6,7 +6,10 @@ const { Pool } = require('pg');
 const { D } = require('./money');
 
 function createPgStore(databaseUrl) {
-  const pool = new Pool({ connectionString: databaseUrl, max: 10 });
+  const pool = new Pool({
+    connectionString: databaseUrl, max: 10,
+    idleTimeoutMillis: 30000, connectionTimeoutMillis: 10000,
+  });
 
   async function init() {
     const schema = fs.readFileSync(path.join(__dirname, '..', 'schema.sql'), 'utf8');
@@ -22,11 +25,36 @@ function createPgStore(databaseUrl) {
       await client.query('COMMIT');
       return result;
     } catch (err) {
-      await client.query('ROLLBACK');
+      try { await client.query('ROLLBACK'); } catch { /* connection already gone */ }
       throw err;
     } finally {
       client.release();
     }
+  }
+
+  // Balance change INSIDE an open transaction. Locks the row; throws
+  // INSUFFICIENT when the result would be negative.
+  async function adjustTx(client, uid, asset, delta, kind = 'adjust', ref = null) {
+    await client.query(
+      'INSERT INTO balances (uid, asset, amount) VALUES ($1, $2, 0) ON CONFLICT (uid, asset) DO NOTHING', [uid, asset]);
+    const { rows } = await client.query(
+      'SELECT amount FROM balances WHERE uid = $1 AND asset = $2 FOR UPDATE', [uid, asset]);
+    const next = D(rows[0].amount).plus(D(delta));
+    if (next.isNegative()) {
+      throw Object.assign(new Error(`Insufficient ${asset} balance`), { code: 'INSUFFICIENT', asset });
+    }
+    await client.query('UPDATE balances SET amount = $3, updated_at = now() WHERE uid = $1 AND asset = $2', [uid, asset, next.toString()]);
+    await client.query('INSERT INTO ledger (uid, asset, delta, balance_after, kind, ref) VALUES ($1,$2,$3,$4,$5,$6)',
+      [uid, asset, D(delta).toString(), next.toString(), kind, ref == null ? null : String(ref)]);
+    return next.toString();
+  }
+
+  async function insertTrade(client, t) {
+    const { rows } = await client.query(
+      `INSERT INTO trades (uid, symbol, side, price, qty, fee, total, pnl)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [t.uid, t.symbol, t.side, t.price, t.qty, t.fee, t.total, t.pnl == null ? null : t.pnl]);
+    return rows[0];
   }
 
   return {
@@ -71,35 +99,174 @@ function createPgStore(databaseUrl) {
     // delta is a decimal string, may be negative. Throws if result < 0.
     // Uses SELECT ... FOR UPDATE so concurrent adjustments can't overdraw.
     async adjustBalance(uid, asset, delta) {
-      return withTx(async (client) => {
-        const { rows } = await client.query(
-          'SELECT amount FROM balances WHERE uid = $1 AND asset = $2 FOR UPDATE',
-          [uid, asset]
-        );
-        const cur = D(rows.length ? rows[0].amount : '0');
-        const next = cur.plus(D(delta));
-        if (next.isNegative()) throw new Error(`Insufficient ${asset} balance`);
-        if (rows.length) {
-          await client.query('UPDATE balances SET amount = $3, updated_at = now() WHERE uid = $1 AND asset = $2', [
-            uid, asset, next.toString(),
-          ]);
-        } else {
-          await client.query('INSERT INTO balances (uid, asset, amount) VALUES ($1, $2, $3)', [
-            uid, asset, next.toString(),
-          ]);
-        }
-        return next.toString();
+      return withTx((c) => adjustTx(c, uid, asset, D(delta)));
+    },
+
+
+    // ---- atomic operations -------------------------------------------------
+    // Each is ONE transaction: either everything applies or nothing does.
+    // Rows are locked (FOR UPDATE / status-guarded UPDATE) so two requests —
+    // or a request racing the engine loop — can never both spend the same
+    // funds, fill the same order twice, or close the same position twice.
+
+    async marketSpot({ uid, symbol, side, base, qty, price, fee, total }) {
+      return withTx(async (c) => {
+        const kind = side === 'buy' ? 'spot_buy' : 'spot_sell';
+        const trade = await insertTrade(c, { uid, symbol, side, price, qty, fee, total });
+        const debitAsset = side === 'buy' ? 'USDT' : base;
+        const debit = side === 'buy' ? D(total).plus(fee) : D(qty);
+        await adjustTx(c, uid, debitAsset, debit.neg(), kind, trade.id);
+        const creditAsset = side === 'buy' ? base : 'USDT';
+        const credit = side === 'buy' ? D(qty) : D(total).minus(fee);
+        await adjustTx(c, uid, creditAsset, credit, kind, trade.id);
+        return trade;
       });
     },
 
-    async setBalance(uid, asset, amount) {
-      await pool.query(
-        `INSERT INTO balances (uid, asset, amount) VALUES ($1, $2, $3)
-         ON CONFLICT (uid, asset) DO UPDATE SET amount = EXCLUDED.amount, updated_at = now()`,
-        [uid, asset, D(amount).toString()]
-      );
-      return D(amount).toString();
+    async placeLimitOrder({ uid, symbol, side, price, qty, lockAsset, lockAmount }) {
+      return withTx(async (c) => {
+        const { rows } = await c.query(
+          `INSERT INTO spot_orders (uid, symbol, side, type, price, qty, locked_asset, locked_amount)
+           VALUES ($1,$2,$3,'limit',$4,$5,$6,$7) RETURNING *`,
+          [uid, symbol, side, price, qty, lockAsset, String(lockAmount)]
+        );
+        await adjustTx(c, uid, lockAsset, D(lockAmount).neg(), 'limit_lock', rows[0].id);
+        return rows[0];
+      });
     },
+
+    // Fill an OPEN limit order exactly once (null if it is no longer open).
+    async fillLimitOrder(id, { creditAsset, creditAmount, trade }) {
+      return withTx(async (c) => {
+        const { rows } = await c.query(
+          `UPDATE spot_orders SET status='filled', filled_qty = qty, updated_at = now()
+           WHERE id = $1 AND status = 'open' AND type = 'limit' RETURNING uid`,
+          [id]
+        );
+        if (!rows.length) return null;
+        const uid = rows[0].uid;
+        await adjustTx(c, uid, creditAsset, D(creditAmount), 'limit_fill', id);
+        return insertTrade(c, { uid, ...trade });
+      });
+    },
+
+    async cancelSpotOrder(uid, id) {
+      return withTx(async (c) => {
+        const { rows } = await c.query(
+          `UPDATE spot_orders SET status='cancelled', updated_at = now()
+           WHERE id = $1 AND uid = $2 AND status = 'open' RETURNING *`,
+          [id, uid]
+        );
+        if (!rows.length) return null;
+        const o = rows[0];
+        if (o.locked_asset && o.locked_amount) await adjustTx(c, uid, o.locked_asset, D(o.locked_amount), 'limit_refund', o.id);
+        return o;
+      });
+    },
+
+    async openFutures({ cost, ...p }) {
+      return withTx(async (c) => {
+        const { rows } = await c.query(
+          `INSERT INTO futures_positions (uid, symbol, side, leverage, entry_price, qty, margin, liquidation_price, tp_price, sl_price)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+          [p.uid, p.symbol, p.side, p.leverage, p.entry_price, p.qty, p.margin, p.liquidation_price, p.tp_price ?? null, p.sl_price ?? null]
+        );
+        await adjustTx(c, p.uid, 'USDT', D(cost).neg(), 'futures_open', rows[0].id);
+        return rows[0];
+      });
+    },
+
+    // Close/liquidate an OPEN position exactly once.
+    async settlePosition(id, { uid, status, reason, credit, realized, trade }) {
+      return withTx(async (c) => {
+        const params = [id, status, String(realized), reason || status];
+        let sql = `UPDATE futures_positions SET status = $2, realized_pnl = $3, close_reason = $4, closed_at = now()
+                   WHERE id = $1 AND status = 'open'`;
+        if (uid) { params.push(uid); sql += ` AND uid = $${params.length}`; }
+        const { rows } = await c.query(sql + ' RETURNING *', params);
+        if (!rows.length) return null;
+        const pos = rows[0];
+        if (D(credit).gt(0)) await adjustTx(c, pos.uid, 'USDT', D(credit), status === 'liquidated' ? 'liquidation' : 'futures_close', pos.id);
+        const t = await insertTrade(c, { uid: pos.uid, ...trade });
+        return { position: pos, trade: t };
+      });
+    },
+
+    async adminCredit(uid, asset, amount, actor) {
+      return withTx(async (c) => {
+        await c.query('INSERT INTO accounts (uid) VALUES ($1) ON CONFLICT (uid) DO NOTHING', [uid]);
+        const balance = await adjustTx(c, uid, asset, D(amount), 'admin_credit', actor || null);
+        // Audit in the SAME transaction: money and audit commit together,
+        // so a failed audit can no longer 500 after the money already moved.
+        await c.query('INSERT INTO admin_audit (actor, action, detail) VALUES ($1,$2,$3)',
+          [actor, 'credit', JSON.stringify({ uid, asset, amount: D(amount).toString(), balance })]);
+        return balance;
+      });
+    },
+
+    // One query instead of 3 per user (was an N+1 in the admin panel).
+    async listUsersSummary(limit = 500) {
+      const { rows } = await pool.query(
+        `SELECT a.uid, a.created_at,
+                COALESCE((SELECT json_object_agg(b.asset, b.amount::text) FROM balances b WHERE b.uid = a.uid), '{}'::json) AS balances,
+                (SELECT COUNT(*)::int FROM futures_positions p WHERE p.uid = a.uid AND p.status = 'open') AS open_positions,
+                (SELECT COUNT(*)::int FROM trades t WHERE t.uid = a.uid) AS trades
+         FROM accounts a ORDER BY a.created_at DESC LIMIT $1`, [limit]);
+      return rows;
+    },
+
+    async overview() {
+      const { rows } = await pool.query(
+        `SELECT (SELECT COUNT(*)::int FROM accounts) AS users,
+                (SELECT COALESCE(SUM(amount),0)::text FROM balances WHERE asset = 'USDT') AS total_usdt_balances,
+                (SELECT COUNT(*)::int FROM futures_positions WHERE status = 'open') AS open_positions,
+                (SELECT COUNT(*)::int FROM trades) AS total_trades`);
+      return rows[0];
+    },
+
+
+    async setProtection(uid, id, tp, sl) {
+      const { rows } = await pool.query(
+        `UPDATE futures_positions SET tp_price = $3, sl_price = $4
+         WHERE id = $1 AND uid = $2 AND status = 'open' RETURNING *`,
+        [id, uid, tp == null ? null : String(tp), sl == null ? null : String(sl)]);
+      return rows[0] || null;
+    },
+
+    async getLedger(uid, limit = 50, asset) {
+      const params = [uid]; let sql = 'SELECT * FROM ledger WHERE uid = $1';
+      if (asset) { params.push(asset); sql += ` AND asset = $${params.length}`; }
+      params.push(limit);
+      const { rows } = await pool.query(sql + ` ORDER BY id DESC LIMIT $${params.length}`, params);
+      return rows;
+    },
+
+    // One portfolio-value point per user per minGap (idempotent under races).
+    async snapshotIfDue(uid, value, minGapMs = 300000) {
+      const { rowCount } = await pool.query(
+        `INSERT INTO equity_snapshots (uid, value)
+         SELECT $1, $2 WHERE NOT EXISTS
+           (SELECT 1 FROM equity_snapshots WHERE uid = $1 AND ts > now() - ($3 || ' milliseconds')::interval)`,
+        [uid, String(value), String(minGapMs)]);
+      if (rowCount && Math.random() < 0.02) {
+        pool.query("DELETE FROM equity_snapshots WHERE ts < now() - interval '120 days'").catch(() => {});
+      }
+      return rowCount > 0;
+    },
+    async getSnapshots(uid, sinceMs) {
+      const { rows } = await pool.query(
+        'SELECT ts, value::text AS value FROM equity_snapshots WHERE uid = $1 AND ts >= $2 ORDER BY ts ASC LIMIT 2000',
+        [uid, new Date(sinceMs).toISOString()]);
+      return rows;
+    },
+
+    async close() { await pool.end(); },
+
+    async audit(actor, action, detail) {
+      await pool.query('INSERT INTO admin_audit (actor, action, detail) VALUES ($1,$2,$3)', [actor, action, JSON.stringify(detail || {})]);
+    },
+
+    async ping() { await pool.query('SELECT 1'); return true; },
 
     async createSpotOrder(o) {
       const { rows } = await pool.query(
@@ -133,21 +300,6 @@ function createPgStore(databaseUrl) {
       return rows;
     },
 
-    async updateSpotOrder(id, patch) {
-      const sets = [];
-      const params = [id];
-      for (const [key, value] of Object.entries(patch)) {
-        params.push(value);
-        sets.push(`${key} = $${params.length}`);
-      }
-      sets.push('updated_at = now()');
-      const { rows } = await pool.query(
-        `UPDATE spot_orders SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
-        params
-      );
-      return rows[0] || null;
-    },
-
     async recordTrade(t) {
       const { rows } = await pool.query(
         `INSERT INTO trades (uid, symbol, side, price, qty, fee, total, pnl)
@@ -170,9 +322,9 @@ function createPgStore(databaseUrl) {
 
     async createPosition(p) {
       const { rows } = await pool.query(
-        `INSERT INTO futures_positions (uid, symbol, side, leverage, entry_price, qty, margin, liquidation_price)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
-        [p.uid, p.symbol, p.side, p.leverage, p.entry_price, p.qty, p.margin, p.liquidation_price]
+        `INSERT INTO futures_positions (uid, symbol, side, leverage, entry_price, qty, margin, liquidation_price, tp_price, sl_price)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+        [p.uid, p.symbol, p.side, p.leverage, p.entry_price, p.qty, p.margin, p.liquidation_price, p.tp_price ?? null, p.sl_price ?? null]
       );
       return rows[0];
     },
@@ -204,20 +356,6 @@ function createPgStore(databaseUrl) {
     async listOpenPositions() {
       const { rows } = await pool.query("SELECT * FROM futures_positions WHERE status = 'open'");
       return rows;
-    },
-
-    async updatePosition(id, patch) {
-      const sets = [];
-      const params = [id];
-      for (const [key, value] of Object.entries(patch)) {
-        params.push(value);
-        sets.push(`${key} = $${params.length}`);
-      }
-      const { rows } = await pool.query(
-        `UPDATE futures_positions SET ${sets.join(', ')} WHERE id = $1 RETURNING *`,
-        params
-      );
-      return rows[0] || null;
     },
   };
 }
