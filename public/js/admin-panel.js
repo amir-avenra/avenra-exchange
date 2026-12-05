@@ -31,7 +31,7 @@
         statCard('Open positions', d.open_positions) +
         statCard('Total trades', d.total_trades);
     } catch (err) {
-      el('admin-stats').innerHTML = `<p class="empty">${err.message}</p>`;
+      el('admin-stats').innerHTML = `<p class="empty">${esc(err.message)}</p>`;
     }
   }
 
@@ -50,8 +50,8 @@
         const name = (u.telegram && u.telegram.username) ? '@' + u.telegram.username
           : (u.telegram && u.telegram.first_name) ? u.telegram.first_name : null;
         const usdt = fmtNum(Number(u.balances.USDT || '0'), 2);
-        return `<tr><td><b>${idLabel}</b>${name ? `<br><span class="muted">${name}</span>` : ''}</td><td>${usdt}</td><td>${u.open_positions}</td><td>${u.trades}</td>` +
-          `<td><button class="mini-btn neutral" data-credit-uid="${u.uid}">Credit</button></td></tr>`;
+        return `<tr><td><b>${esc(idLabel)}</b>${name ? `<br><span class="muted">${esc(name)}</span>` : ''}</td><td>${usdt}</td><td>${u.open_positions}</td><td>${u.trades}</td>` +
+          `<td><button class="mini-btn neutral" data-credit-uid="${esc(u.uid)}">Credit</button></td></tr>`;
       }).join('');
       body.querySelectorAll('[data-credit-uid]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -60,7 +60,7 @@
         });
       });
     } catch (err) {
-      el('admin-users-body').innerHTML = `<tr><td colspan="5" class="empty">${err.message}</td></tr>`;
+      el('admin-users-body').innerHTML = `<tr><td colspan="5" class="empty">${esc(err.message)}</td></tr>`;
     }
   }
 
@@ -123,7 +123,7 @@
     // how much room the position has left before it liquidates.
     const liqDist = mark && liq ? (p.side === 'long' ? (mark - liq) / mark : (liq - mark) / mark) * 100 : null;
     const sideCls = p.side === 'long' ? 'long' : 'short';
-    const who = p.user_name ? `${p.user} <span class="muted">(${p.user_name})</span>` : p.user;
+    const who = p.user_name ? `${esc(p.user)} <span class="muted">(${esc(p.user_name)})</span>` : esc(p.user);
     const tf = posTf(p.id);
     const tfBtns = ADMIN_TFS.map((t) =>
       `<button class="tf-btn${t === tf ? ' active' : ''}" data-pos-tf="${t}">${t}</button>`).join('');
@@ -305,7 +305,7 @@
     } catch (err) {
       const wrap = el('admin-positions');
       if (wrap && !wrap.querySelector('.pos-card')) {
-        wrap.innerHTML = `<p class="empty">${err.message}</p>`;
+        wrap.innerHTML = `<p class="empty">${esc(err.message)}</p>`;
       }
     } finally {
       loadPositions.busy = false;
