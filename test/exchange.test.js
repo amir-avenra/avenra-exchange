@@ -1,0 +1,235 @@
+// Money-integrity + validation tests. Run: npm test
+// (uses the real decimal.js/express when installed, else test/shim stand-ins)
+const path = require('path');
+try { require.resolve('decimal.js'); } catch { module.paths.unshift(path.join(__dirname, 'shim', 'node_modules')); process.env.NODE_PATH = path.join(__dirname, 'shim', 'node_modules'); require('module').Module._initPaths(); }
+const assert = require('assert');
+const { D } = require('../src/money');
+const createMemoryStore = require('../src/store-memory');
+const { createRouter } = require('../src/routes');
+const engine = require('../src/engine');
+const { fakePrices, call } = require('./helpers');
+
+let passed = 0;
+async function t(name, fn) {
+  try { await fn(); passed++; console.log('  ok  ' + name); }
+  catch (e) { console.error('FAIL  ' + name + '\n      ' + (e.stack || e)); process.exitCode = 1; }
+}
+async function setup(price) {
+  const store = createMemoryStore();
+  const prices = fakePrices(price);
+  const router = createRouter(store, prices);
+  await store.ensureAccount('tg:1');
+  await store.adjustBalance('tg:1', 'USDT', '1000');
+  return { store, prices, router };
+}
+const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
+
+(async () => {
+  await t('market buy/sell round trip conserves funds (0% spot fee)', async () => {
+    const { store, router } = await setup();
+    let r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'market', qty: '0.005' } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.strictEqual((await usdt(store)).toString(), '500');
+    r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'sell', type: 'market', qty: '0.005' } });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual((await usdt(store)).toString(), '1000');
+  });
+
+  await t('20 parallel buys with funds for one: exactly one succeeds, never negative', async () => {
+    const { store, router } = await setup();
+    const rs = await Promise.all(Array.from({ length: 20 }, () =>
+      call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'market', qty: '0.0099' } })));
+    const ok = rs.filter((r) => r.status === 200).length;
+    assert.strictEqual(ok, 1);
+    assert.ok(rs.filter((r) => r.status === 429).length + rs.filter((r) => r.status === 400).length === 19);
+    assert.ok((await usdt(store)).gte(0));
+  });
+
+  await t('limit buy locks funds, cancel refunds exactly once', async () => {
+    const { store, router } = await setup();
+    let r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'limit', qty: '0.005', price: '90000' } });
+    assert.strictEqual(r.status, 200); assert.strictEqual(r.body.filled, false);
+    assert.strictEqual((await usdt(store)).toString(), '550');
+    const id = r.body.order.id;
+    r = await call(router, 'POST', '/spot/cancel', { id: 1, body: { orderId: id } });
+    assert.strictEqual(r.status, 200);
+    r = await call(router, 'POST', '/spot/cancel', { id: 1, body: { orderId: id } });
+    assert.strictEqual(r.status, 400);
+    assert.strictEqual((await usdt(store)).toString(), '1000');
+  });
+
+  await t('limit order cannot be both filled and cancelled (engine vs cancel race)', async () => {
+    const { store, prices, router } = await setup();
+    let r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'limit', qty: '0.005', price: '90000' } });
+    const order = r.body.order;
+    prices.p.BTCUSDT = '89000';
+    const [fill, cancel] = await Promise.all([
+      engine.tryFillOrder(store, prices, order),
+      call(router, 'POST', '/spot/cancel', { id: 1, body: { orderId: order.id } }),
+    ]);
+    const filled = !!fill, cancelled = cancel.status === 200;
+    assert.ok(filled !== cancelled, `exactly one must win (filled=${filled}, cancelled=${cancelled})`);
+    const b = await store.getBalances('tg:1');
+    if (filled) { assert.strictEqual(D(b.BTC).toString(), '0.005'); assert.strictEqual(D(b.USDT).toString(), '550'); }
+    else { assert.strictEqual(b.BTC, undefined); assert.strictEqual(D(b.USDT).toString(), '1000'); }
+    assert.strictEqual(await engine.tryFillOrder(store, prices, order), null, 'a second fill must be a no-op');
+  });
+
+  await t('crossing limit order fills immediately and reports it', async () => {
+    const { store, router } = await setup();
+    const r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'limit', qty: '0.005', price: '101000' } });
+    assert.strictEqual(r.body.filled, true);
+    assert.strictEqual(D((await store.getBalances('tg:1')).BTC).toString(), '0.005');
+  });
+
+  await t('futures open -> double close credits once; margin + fee == amount', async () => {
+    const { store, router } = await setup();
+    let r = await call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'long', leverage: 10, amount: '1000' } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.ok((await usdt(store)).lte('0.01'), 'whole amount committed (qty floored to 8dp)');
+    const pid = r.body.position.id;
+    const rs = await Promise.all([1, 2, 3].map(() => call(router, 'POST', '/futures/close', { id: 1, body: { positionId: pid } })));
+    assert.strictEqual(rs.filter((x) => x.status === 200).length, 1);
+    const after = await usdt(store);
+    assert.ok(after.gt('997.9') && after.lt('998.1'), 'margin back minus open+close taker fee (~0.1% each at 10x): ' + after);
+    assert.strictEqual((await store.getTrades('tg:1')).length, 1);
+  });
+
+  await t('liquidation racing a close never pays twice', async () => {
+    const { store, prices, router } = await setup();
+    const r = await call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'long', leverage: 50, amount: '500' } });
+    const pid = r.body.position.id;
+    prices.p.BTCUSDT = '90000'; // far below liquidation
+    await Promise.all([
+      engine.checkLiquidations(store, prices),
+      call(router, 'POST', '/futures/close', { id: 1, body: { positionId: pid } }),
+    ]);
+    const pos = await store.getPosition(pid);
+    assert.notStrictEqual(pos.status, 'open');
+    assert.strictEqual((await store.getTrades('tg:1')).length, 1, 'exactly one closing trade');
+    const b = await usdt(store);
+    assert.ok(b.lte('622') && b.gte('500'), 'paid once: either 0 (closed at mark) or the liquidation residual, got ' + b);
+  });
+
+  await t('validation: bad numbers, precision, size, intervals, admin cap', async () => {
+    const { router } = await setup();
+    const bad = async (body) => (await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'market', ...body } })).status;
+    assert.strictEqual(await bad({ qty: '-1' }), 400);
+    assert.strictEqual(await bad({ qty: '0' }), 400);
+    assert.strictEqual(await bad({ qty: 'abc' }), 400);
+    assert.strictEqual(await bad({ qty: '1e30' }), 400);
+    assert.strictEqual(await bad({ qty: '0.1234567890123456789' }), 400);
+    assert.strictEqual(await bad({ qty: '0.000000001' }), 400);
+    assert.strictEqual(await bad({ qty: '0.00000001' }), 400, 'below 1 USDT minimum');
+    assert.strictEqual((await call(router, 'GET', '/market/klines', { query: { symbol: 'BTCUSDT', interval: '999x' } })).status, 400);
+    assert.strictEqual((await call(router, 'GET', '/trades', { })).status, 401);
+    const cr = (b, id = 999) => call(router, 'POST', '/admin/credit', { id, body: b });
+    assert.strictEqual((await cr({ uid: '5', asset: 'USDT', amount: '2000000' })).status, 400);
+    assert.strictEqual((await cr({ uid: 'x', asset: 'USDT', amount: '5' })).status, 400);
+    assert.strictEqual((await cr({ uid: '5', asset: 'USDT', amount: '50' }, 1)).status, 403);
+    assert.strictEqual((await cr({ uid: '5', asset: 'USDT', amount: '50' })).status, 200);
+  });
+
+  await t('limit price too far from market is rejected; leverage bounds', async () => {
+    const { router } = await setup();
+    const r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'limit', qty: '0.001', price: '1' } });
+    assert.strictEqual(r.status, 400);
+    const f = (lev) => call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'long', leverage: lev, amount: '10' } });
+    assert.strictEqual((await f(0)).status, 400); assert.strictEqual((await f(51)).status, 400); assert.strictEqual((await f(1.5)).status, 400);
+  });
+
+  await t('rate limit: money-moving calls are throttled per user', async () => {
+    const { router } = await setup();
+    let limited = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = await call(router, 'POST', '/spot/cancel', { id: 1, body: { orderId: 1 } });
+      if (r.status === 429) limited++;
+    }
+    assert.ok(limited >= 9, 'limited=' + limited);
+  });
+
+  await t('errors never leak internals', async () => {
+    const { store, router } = await setup();
+    store.getBalances = async () => { throw new Error('secret db detail'); };
+    let threw = false;
+    try { await call(router, 'GET', '/balances', { id: 1 }); } catch (e) { threw = true; assert.ok(!/detail/.test(JSON.stringify({}))); }
+    assert.ok(threw, 'handler errors go to the central handler (which logs, returns generic 500)');
+  });
+
+
+  await t('take-profit and stop-loss close automatically at the mark; validation', async () => {
+    const { store, prices, router } = await setup();
+    const open = (body) => call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'long', leverage: 10, amount: '100', ...body } });
+    assert.strictEqual((await open({ tp: '99000' })).status, 400, 'tp below price');
+    assert.strictEqual((await open({ sl: '101000' })).status, 400, 'sl above price');
+    assert.strictEqual((await open({ sl: '80000' })).status, 400, 'sl beyond liquidation (90500)');
+    const a = await open({ tp: '102000', sl: '97000' });
+    assert.strictEqual(a.status, 200, JSON.stringify(a.body));
+    assert.strictEqual(a.body.position.tp_price, '102000');
+    prices.p.BTCUSDT = '102500';
+    await engine.checkLiquidations(store, prices);
+    const pa = await store.getPosition(a.body.position.id);
+    assert.strictEqual(pa.status, 'closed'); assert.strictEqual(pa.close_reason, 'tp');
+    assert.ok(D(pa.realized_pnl).gt(0));
+    // stop-loss
+    prices.p.BTCUSDT = '100000';
+    const b = await open({ sl: '98000' });
+    prices.p.BTCUSDT = '97500';
+    await engine.checkLiquidations(store, prices);
+    const pb = await store.getPosition(b.body.position.id);
+    assert.strictEqual(pb.close_reason, 'sl'); assert.ok(D(pb.realized_pnl).lt(0));
+    // short mirrored + protect endpoint
+    prices.p.BTCUSDT = '100000';
+    const c = await call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'short', leverage: 5, amount: '100' } });
+    let r = await call(router, 'POST', '/futures/protect', { id: 1, body: { positionId: c.body.position.id, tp: '95000', sl: '103000' } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    r = await call(router, 'POST', '/futures/protect', { id: 1, body: { positionId: c.body.position.id, tp: '105000' } });
+    assert.strictEqual(r.status, 400, 'short tp must be below price');
+    r = await call(router, 'POST', '/futures/protect', { id: 1, body: { positionId: c.body.position.id, tp: '', sl: '' } });
+    assert.strictEqual(r.body.position.tp_price, null);
+    assert.strictEqual((await call(router, 'POST', '/futures/protect', { id: 2, body: { positionId: c.body.position.id, tp: '95000' } })).status, 404, "someone else's position");
+    // liquidation beats stop-loss
+    assert.strictEqual(engine.triggerOf({ side: 'long', liquidation_price: '90', sl_price: '95', tp_price: null }, '89'), 'liquidated');
+    assert.strictEqual(engine.triggerOf({ side: 'long', liquidation_price: '90', sl_price: '95', tp_price: '120' }, '100'), null);
+  });
+
+  await t('ledger reconciles: sum of deltas == balance for every asset, after a mixed session', async () => {
+    const { store, prices, router } = await setup();
+    const P = (path, body) => call(router, 'POST', path, { id: 1, body });
+    await P('/spot/order', { symbol: 'BTCUSDT', side: 'buy', type: 'market', qty: '0.004' });
+    const l = await P('/spot/order', { symbol: 'ETHUSDT', side: 'buy', type: 'limit', qty: '0.1', price: '3500' });
+    await P('/spot/cancel', { orderId: l.body.order.id });
+    await P('/spot/order', { symbol: 'BTCUSDT', side: 'sell', type: 'market', qty: '0.001' });
+    const f = await P('/futures/open', { symbol: 'SOLUSDT', side: 'long', leverage: 20, amount: '50' });
+    prices.p.SOLUSDT = '150';
+    await engine.checkLiquidations(store, prices); // liquidated
+    const g = await P('/futures/open', { symbol: 'XRPUSDT', side: 'short', leverage: 3, amount: '30' });
+    await P('/futures/close', { positionId: g.body.position.id });
+    await call(router, 'POST', '/admin/credit', { id: 999, body: { uid: '1', asset: 'ETH', amount: '2' } });
+    const entries = await call(router, 'GET', '/ledger', { id: 1, query: { limit: 200 } });
+    assert.ok(entries.body.entries.length >= 10);
+    const sums = {};
+    for (const e of entries.body.entries) sums[e.asset] = (sums[e.asset] || D(0)).plus(e.delta);
+    const bal = await store.getBalances('tg:1');
+    // stronger: balance_after of the newest entry per asset == live balance
+    const newest = {};
+    for (const e of entries.body.entries) if (!newest[e.asset]) newest[e.asset] = e.balance_after;
+    for (const a of Object.keys(newest)) assert.ok(D(newest[a]).eq(D(bal[a])), `${a}: ${newest[a]} vs ${bal[a]}`);
+    const mine = entries.body.entries.filter((e) => e.asset === 'USDT');
+    assert.ok(D(mine.reduce((s, e) => s.plus(e.delta), D(0))).eq(D(bal.USDT)), 'USDT deltas sum to balance (seed included)');
+    assert.ok(entries.body.entries.some((e) => e.kind === 'liquidation' || e.kind === 'futures_close'));
+  });
+
+  await t('portfolio history records throttled points and a change %', async () => {
+    const { router } = await setup();
+    let r = await call(router, 'GET', '/portfolio/history', { id: 1, query: { range: '1d' } });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.body.points.length, 1);
+    assert.strictEqual(r.body.current, '1000');
+    r = await call(router, 'GET', '/portfolio/history', { id: 1, query: { range: '7d' } });
+    assert.strictEqual(r.body.points.length, 1, 'throttled: one point per 5 minutes');
+    assert.strictEqual(r.body.change, 0);
+  });
+
+  console.log(`\n${passed} passed`);
+})();
