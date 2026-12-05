@@ -21,27 +21,66 @@ try {
   APP_VERSION = require('child_process').execSync('git rev-parse --short HEAD', { cwd: __dirname, encoding: 'utf8', timeout: 5000 }).trim() || APP_VERSION;
 } catch { /* keep the timestamp fallback */ }
 
+function isProd() { return process.env.NODE_ENV === 'production'; }
+
 async function main() {
   const store = getStore();
   try {
     await store.init();
     console.log(`[db] store ready (mode: ${store.mode})`);
   } catch (err) {
-    // Postgres configured but unreachable: fall back to memory so the
-    // server still boots for testing. Loud warning, not silent.
-    console.error('[db] Postgres init failed, falling back to in-memory store:', err.message);
+    // A real exchange must never silently switch to an in-memory store:
+    // every balance would vanish on the next restart. In production we stop
+    // (the host restarts us and the problem is visible); in development we
+    // fall back so the app still boots.
+    if (isProd() || process.env.ALLOW_MEMORY_FALLBACK !== '1') {
+      console.error('[db] Postgres init failed — refusing to start:', err.message);
+      console.error('[db] (set ALLOW_MEMORY_FALLBACK=1 for local development only)');
+      process.exit(1);
+    }
+    console.error('[db] Postgres init failed, falling back to in-memory store (DEV ONLY):', err.message);
     const mem = require('./src/store-memory')();
     await mem.init();
-    global.__store = mem;
     startServer(mem);
     return;
+  }
+  if (isProd() && store.mode !== 'postgres') {
+    console.error('[db] FATAL: production requires DATABASE_URL (Postgres).');
+    process.exit(1);
   }
   startServer(store);
 }
 
+function securityHeaders(req, res, next) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  // Telegram opens the mini app in a WebView (iframe on desktop/web), so
+  // framing is limited to Telegram's own origins rather than denied.
+  res.setHeader('Content-Security-Policy', [
+    "default-src 'self'",
+    "script-src 'self' https://telegram.org",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "connect-src 'self' wss://stream.binance.com:9443 wss://data-stream.binance.vision",
+    "frame-ancestors https://web.telegram.org https://*.telegram.org https://telegram.org",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "object-src 'none'",
+  ].join('; '));
+  if (req.secure || req.get('x-forwarded-proto') === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000');
+  }
+  next();
+}
+
 function startServer(store) {
   const app = express();
-  app.use(express.json({ limit: '256kb' }));
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1); // Render / nginx: real client IP for rate limits
+  app.use(securityHeaders);
+  app.use(express.json({ limit: '32kb' }));
 
   // Versioned app assets (?v=<commit>) are immutable: cache them hard.
   app.use((req, res, next) => {
@@ -52,8 +91,7 @@ function startServer(store) {
   });
 
   // The HTML shells carry the version token: serve them fresh (revalidate
-  // every open) with the current version injected, so the phone always
-  // requests the current JS/CSS URLs after a deploy.
+  // every open) with the current version injected.
   const PUBLIC_DIR = path.join(__dirname, 'public');
   const fs = require('fs');
   app.get(['/', '/index.html', '/wallet.html'], (req, res, next) => {
@@ -65,33 +103,39 @@ function startServer(store) {
     });
   });
 
-  app.use(express.static(PUBLIC_DIR));
+  app.use(express.static(PUBLIC_DIR, { maxAge: '1h', index: false }));
 
-  // Health endpoint for uptime monitors (UptimeRobot etc.).
-  app.get('/health', (req, res) => {
-    res.json({
-      status: 'ok',
-      db: store.mode,
-      prices: prices.getAll(),
-      uptime_seconds: Math.floor(process.uptime()),
-      time: new Date().toISOString(),
+  // Health for uptime monitors. Deliberately minimal: no prices, no
+  // internals. Liveness is about the server + database only: 200 while
+  // they are up, 503 only when the DB is down. Price freshness is reported
+  // as a boolean in the body but never fails liveness — a Binance outage
+  // must not mark the container unhealthy or restart-loop it.
+  app.get('/health', async (req, res) => {
+    let dbOk = true;
+    try { await store.ping(); } catch { dbOk = false; }
+    const pricesOk = prices.isFresh();
+    res.status(dbOk ? 200 : 503).json({
+      status: dbOk ? 'ok' : 'degraded',
+      db: dbOk, prices: pricesOk,
     });
   });
 
   app.use('/api', createRouter(store, prices));
+  app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
 
-  // JSON error handler
+  // JSON error handler: log the detail server-side, never send it to clients.
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
-    console.error('[api error]', err);
-    res.status(500).json({ error: 'internal error', detail: err.message });
+    if (err && err.type === 'entity.parse.failed') return res.status(400).json({ error: 'invalid JSON' });
+    if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'request too large' });
+    console.error('[api error]', req.method, req.path, err);
+    res.status(500).json({ error: 'internal error' });
   });
 
-  // Price feed + engine loop: refresh Binance prices, then match limit
-  // orders and liquidate futures positions. Guarded against overlap.
-  prices.start(2000);
+  // Price feed + engine loop (one poll per tick), guarded against overlap.
+  prices.start();
   let engineRunning = false;
-  setInterval(async () => {
+  const tick = setInterval(async () => {
     if (engineRunning) return;
     engineRunning = true;
     try {
@@ -104,13 +148,28 @@ function startServer(store) {
     }
   }, 2000);
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[server] listening on http://0.0.0.0:${PORT} (store: ${store.mode})`);
-    // Telegram bot: answers /start with the welcome message + mini-app button.
-    // Long polling, no webhook needed; runs in the background and can never
-    // crash the exchange (its errors are caught inside the loop).
     startBot();
   });
+
+  // Graceful shutdown: stop accepting, let the running engine tick finish,
+  // then close the pool (Render sends SIGTERM on every deploy).
+  let closing = false;
+  async function shutdown(sig) {
+    if (closing) return;
+    closing = true;
+    console.log(`[server] ${sig} received, shutting down`);
+    clearInterval(tick);
+    server.close();
+    const t0 = Date.now();
+    while (engineRunning && Date.now() - t0 < 8000) await new Promise((r) => setTimeout(r, 100));
+    try { await store.close(); } catch { /* ignore */ }
+    process.exit(0);
+  }
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (r) => console.error('[unhandledRejection]', r));
 }
 
 main().catch((err) => {
