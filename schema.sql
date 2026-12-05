@@ -69,3 +69,55 @@ CREATE TABLE IF NOT EXISTS futures_positions (
 );
 CREATE INDEX IF NOT EXISTS idx_futures_uid ON futures_positions (uid);
 CREATE INDEX IF NOT EXISTS idx_futures_open ON futures_positions (status);
+
+-- ---- integrity & performance (v2) ----------------------------------------
+-- A balance can never be negative, even if application code has a bug.
+DO $$ BEGIN
+  ALTER TABLE balances ADD CONSTRAINT balances_nonneg CHECK (amount >= 0);
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE INDEX IF NOT EXISTS idx_trades_uid_id ON trades (uid, id DESC);
+CREATE INDEX IF NOT EXISTS idx_spot_orders_uid_status ON spot_orders (uid, status);
+CREATE INDEX IF NOT EXISTS idx_futures_uid_status ON futures_positions (uid, status);
+
+-- Every admin balance change is recorded (who, what, when).
+CREATE TABLE IF NOT EXISTS admin_audit (
+  id         BIGSERIAL PRIMARY KEY,
+  actor      TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  detail     JSONB NOT NULL DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---- v2.1: take-profit / stop-loss, ledger, portfolio history -------------
+ALTER TABLE futures_positions ADD COLUMN IF NOT EXISTS tp_price NUMERIC(36, 18);
+ALTER TABLE futures_positions ADD COLUMN IF NOT EXISTS sl_price NUMERIC(36, 18);
+ALTER TABLE futures_positions ADD COLUMN IF NOT EXISTS close_reason TEXT; -- manual | tp | sl | liquidated
+
+-- Double-entry-style journal: EVERY balance change, with the balance after it.
+-- SUM(delta) per (uid, asset) always equals the live balance.
+CREATE TABLE IF NOT EXISTS ledger (
+  id            BIGSERIAL PRIMARY KEY,
+  uid           TEXT NOT NULL REFERENCES accounts(uid),
+  asset         TEXT NOT NULL,
+  delta         NUMERIC(36, 18) NOT NULL,
+  balance_after NUMERIC(36, 18) NOT NULL,
+  kind          TEXT NOT NULL,   -- spot_buy spot_sell limit_lock limit_fill limit_refund futures_open futures_close liquidation admin_credit adjust
+  ref           TEXT,            -- trade / order / position id, or admin uid
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_uid_id ON ledger (uid, id DESC);
+
+CREATE TABLE IF NOT EXISTS equity_snapshots (
+  id    BIGSERIAL PRIMARY KEY,
+  uid   TEXT NOT NULL REFERENCES accounts(uid),
+  value NUMERIC(36, 18) NOT NULL,
+  ts    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_equity_uid_ts ON equity_snapshots (uid, ts);
+
+-- Balances that existed before the ledger get one 'opening' entry so the
+-- journal reconciles from day one.
+INSERT INTO ledger (uid, asset, delta, balance_after, kind)
+SELECT b.uid, b.asset, b.amount, b.amount, 'opening' FROM balances b
+WHERE b.amount <> 0 AND NOT EXISTS (SELECT 1 FROM ledger l WHERE l.uid = b.uid AND l.asset = b.asset);
