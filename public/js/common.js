@@ -46,6 +46,12 @@ function fmtQty(symbol, qty) {
   return fmtNum(qty, symbol === 'XRPUSDT' ? 2 : 6);
 }
 
+// HTML-escape any text that is not ours (Telegram names, server errors)
+// before it goes into innerHTML.
+function esc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 let toastTimer = null;
 function toast(msg, kind = 'ok') {
   const el = document.getElementById('toast');
