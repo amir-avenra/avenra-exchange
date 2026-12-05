@@ -43,6 +43,7 @@
         </tr>`;
       }).join('');
       document.getElementById('wallet-body').innerHTML = rows;
+      if (window.Polish) window.Polish.allocation('wallet-alloc', ASSETS.map((a) => ({ asset: a, value: Number(balances[a] || 0) * (a === 'USDT' ? 1 : Number(prices.prices[a + 'USDT'] || 0)) })));
       document.getElementById('wallet-total-value').textContent = fmtUsd(total);
       // Header shows the plain number + the "USDT" label next to it.
       document.getElementById('total-balance-value').textContent = fmtNum(total, 2);
@@ -53,6 +54,32 @@
       toast(err.message, 'err');
     }
   }
+  const KINDS = {
+    spot_buy: 'Spot buy', spot_sell: 'Spot sell', limit_lock: 'Limit order placed', limit_fill: 'Limit order filled',
+    limit_refund: 'Limit order cancelled', futures_open: 'Futures opened', futures_close: 'Futures closed',
+    liquidation: 'Liquidation', admin_credit: 'Deposit (admin)', adjust: 'Adjustment', opening: 'Opening balance',
+  };
+  let ledgerAsset = '';
+  async function loadLedger() {
+    const box = document.getElementById('ledger-list');
+    if (!box) return;
+    try {
+      const d = await api('/api/ledger?limit=40' + (ledgerAsset ? '&asset=' + ledgerAsset : ''));
+      if (!d.entries.length) { box.innerHTML = '<p class="empty">No activity yet. Every balance change will be listed here.</p>'; return; }
+      box.innerHTML = d.entries.map((e) => {
+        const v = Number(e.delta);
+        return `<div class="led-row"><div><b>${esc(KINDS[e.kind] || e.kind)}</b><small>${esc(new Date(e.created_at).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }))}</small></div>
+          <div class="led-amt"><b class="${v >= 0 ? 'up' : 'down'}">${v >= 0 ? '+' : ''}${fmtNum(v, 6)} ${esc(e.asset)}</b><small>Balance ${fmtNum(e.balance_after, 6)}</small></div></div>`;
+      }).join('');
+    } catch (err) { box.innerHTML = `<p class="empty">${esc(err.message)}</p>`; }
+  }
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('#ledger-filter button');
+    if (!b) return;
+    ledgerAsset = b.dataset.a;
+    document.querySelectorAll('#ledger-filter button').forEach((x) => x.classList.toggle('active', x === b));
+    loadLedger();
+  });
   window.refreshBalances = refresh;
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -76,6 +103,8 @@
       }
     } catch {}
     refresh();
+    loadLedger();
     setInterval(refresh, 5000);
+    setInterval(loadLedger, 15000);
   });
 })();
