@@ -1,6 +1,8 @@
 // Trading engine: limit-order matching + futures auto-liquidation.
-// Runs on every price tick (see server.js). Pure-ish functions are exported
-// for testing (liquidationPrice / unrealizedPnl live in money.js).
+// Runs on every price tick (see server.js). Every state change goes through
+// an ATOMIC store operation (fillLimitOrder / settlePosition), so an order
+// fills at most once and a position settles at most once — even when the
+// engine races a user's cancel/close request.
 const { D, SPOT_FEE_RATE, FUTURES_TAKER_FEE_RATE, unrealizedPnl } = require('./money');
 const tradeEvents = require('./events');
 
@@ -9,42 +11,46 @@ function baseAsset(symbol) {
 }
 
 /**
- * Fill any open limit orders whose price has been reached by the mark price.
- * The exchange itself is the counterparty (simulated infinite liquidity at
- * the Binance mark price). Funds were already locked at order placement:
- *  - buy:  USDT (qty * price * (1 + fee)) was debited
- *  - sell: base qty was debited
- * So a fill only credits the other side.
+ * Try to fill ONE open limit order against the current mark price.
+ * Funds were locked at placement (buy: USDT notional+fee, sell: base qty),
+ * so a fill only credits the other side. Returns the trade, or null when the
+ * price has not been reached / the order is no longer open.
  */
+async function tryFillOrder(store, prices, order) {
+  const mark = prices.getPrice(order.symbol);
+  if (!mark) return null;
+  const reached = order.side === 'buy' ? D(mark).lte(order.price) : D(mark).gte(order.price);
+  if (!reached) return null;
+
+  const qty = D(order.qty);
+  const price = D(order.price);
+  const notional = qty.mul(price);
+  const fee = notional.mul(SPOT_FEE_RATE);
+  const trade = await store.fillLimitOrder(order.id, {
+    creditAsset: order.side === 'buy' ? baseAsset(order.symbol) : 'USDT',
+    creditAmount: (order.side === 'buy' ? qty : notional.minus(fee)).toString(),
+    trade: {
+      symbol: order.symbol, side: order.side,
+      price: price.toString(), qty: qty.toString(),
+      fee: fee.toString(), total: notional.toString(),
+    },
+  });
+  if (trade) {
+    console.log(`[engine] filled limit order #${order.id} ${order.symbol} ${order.side} ${order.qty} @ ${order.price}`);
+    tradeEvents.push('spot_fill', {
+      uid: order.uid, symbol: order.symbol, side: order.side,
+      qty: qty.toString(), price: price.toString(),
+      total: notional.toString(), fee: fee.toString(),
+    });
+  }
+  return trade;
+}
+
 async function matchLimitOrders(store, prices) {
   const orders = await store.listOpenLimitOrders();
   for (const order of orders) {
-    const mark = prices.getPrice(order.symbol);
-    if (!mark) continue;
-    const reached = order.side === 'buy' ? D(mark).lte(order.price) : D(mark).gte(order.price);
-    if (!reached) continue;
-
-    const qty = D(order.qty);
-    const price = D(order.price);
-    const notional = qty.mul(price);
-    const fee = notional.mul(SPOT_FEE_RATE); // KCEX spot maker fee is 0%
     try {
-      if (order.side === 'buy') {
-        await store.adjustBalance(order.uid, baseAsset(order.symbol), qty.toString());
-      } else {
-        await store.adjustBalance(order.uid, 'USDT', notional.minus(fee).toString());
-      }
-      await store.recordTrade({
-        uid: order.uid,
-        symbol: order.symbol,
-        side: order.side,
-        price: price.toString(),
-        qty: qty.toString(),
-        fee: fee.toString(),
-        total: notional.toString(),
-      });
-      await store.updateSpotOrder(order.id, { status: 'filled', filled_qty: qty.toString() });
-      console.log(`[engine] filled limit order #${order.id} ${order.symbol} ${order.side} ${order.qty} @ ${order.price}`);
+      await tryFillOrder(store, prices, order);
     } catch (err) {
       console.error(`[engine] failed to fill order #${order.id}:`, err.message);
     }
@@ -52,52 +58,85 @@ async function matchLimitOrders(store, prices) {
 }
 
 /**
- * Liquidate any open futures position whose mark price crossed its
- * liquidation price. The position closes at the liquidation price; the
- * trader keeps margin + pnl - fee (clamped at >= 0).
+ * Settle a position at `price`: the trader keeps margin + pnl - fee,
+ * clamped at >= 0 (isolated margin: loss can never exceed the margin).
+ */
+function settlement(pos, price) {
+  const qty = D(pos.qty);
+  const pnl = unrealizedPnl(pos, price);
+  const notional = qty.mul(D(price));
+  const fee = notional.mul(FUTURES_TAKER_FEE_RATE);
+  const realized = pnl.minus(fee);
+  const credit = D(pos.margin).plus(realized);
+  return { pnl, fee, notional, realized, credit: credit.isNegative() ? D(0) : credit };
+}
+
+function closingTrade(pos, price, s) {
+  return {
+    symbol: pos.symbol,
+    side: pos.side === 'long' ? 'sell' : 'buy',
+    price: D(price).toString(), qty: pos.qty,
+    fee: s.fee.toString(), total: s.notional.toString(),
+    pnl: s.realized.toString(),
+  };
+}
+
+/**
+ * Which automatic exit (if any) a position has hit at `mark`.
+ * Liquidation always wins over TP/SL; if both TP and SL were somehow hit,
+ * the stop-loss wins (the conservative reading for the trader's balance).
+ * Returns 'liquidated' | 'sl' | 'tp' | null.
+ */
+function triggerOf(pos, mark) {
+  const m = D(mark);
+  const long = pos.side === 'long';
+  if (long ? m.lte(pos.liquidation_price) : m.gte(pos.liquidation_price)) return 'liquidated';
+  if (pos.sl_price != null && (long ? m.lte(pos.sl_price) : m.gte(pos.sl_price))) return 'sl';
+  if (pos.tp_price != null && (long ? m.gte(pos.tp_price) : m.lte(pos.tp_price))) return 'tp';
+  return null;
+}
+
+/**
+ * Liquidate positions whose mark crossed the liquidation price (closes AT the
+ * liquidation price), and close positions that hit their take-profit /
+ * stop-loss (closes at the mark, i.e. what the market actually offered).
  */
 async function checkLiquidations(store, prices) {
   const positions = await store.listOpenPositions();
   for (const pos of positions) {
     const mark = prices.getPrice(pos.symbol);
     if (!mark) continue;
-    const liq = D(pos.liquidation_price);
-    const hit = pos.side === 'long' ? D(mark).lte(liq) : D(mark).gte(liq);
-    if (!hit) continue;
-
-    const qty = D(pos.qty);
-    const pnl = unrealizedPnl(pos, pos.liquidation_price); // pnl at liq price
-    const fee = qty.mul(D(pos.liquidation_price)).mul(FUTURES_TAKER_FEE_RATE); // KCEX taker 0.01%
-    const credit = D(pos.margin).plus(pnl).minus(fee);
-    const creditClamped = credit.isNegative() ? D(0) : credit;
+    const trig = triggerOf(pos, mark);
+    if (!trig) continue;
     try {
-      if (creditClamped.gt(0)) {
-        await store.adjustBalance(pos.uid, 'USDT', creditClamped.toString());
+      const liq = trig === 'liquidated';
+      const price = liq ? pos.liquidation_price : mark;
+      const s = settlement(pos, price);
+      const done = await store.settlePosition(pos.id, {
+        status: liq ? 'liquidated' : 'closed', reason: trig,
+        credit: s.credit.toString(), realized: s.realized.toString(),
+        trade: closingTrade(pos, price, s),
+      });
+      if (!done) continue; // the user closed it a moment earlier
+      if (liq) {
+        tradeEvents.push('futures_liquidated', {
+          uid: pos.uid, symbol: pos.symbol, side: pos.side,
+          leverage: pos.leverage, qty: pos.qty,
+          entry_price: pos.entry_price, liquidation_price: pos.liquidation_price,
+          margin: pos.margin, realized_pnl: s.realized.toString(),
+        });
+        console.log(`[engine] LIQUIDATED position #${pos.id} ${pos.symbol} ${pos.side} @ ${pos.liquidation_price}`);
+      } else {
+        tradeEvents.push('futures_close', {
+          uid: pos.uid, symbol: pos.symbol, side: pos.side,
+          leverage: pos.leverage, qty: pos.qty, reason: trig,
+          entry_price: pos.entry_price, close_price: D(price).toString(),
+          realized_pnl: s.realized.toString(),
+        });
+        console.log(`[engine] ${trig.toUpperCase()} closed position #${pos.id} ${pos.symbol} ${pos.side} @ ${price}`);
       }
-      await store.updatePosition(pos.id, {
-        status: 'liquidated',
-        realized_pnl: pnl.minus(fee).toString(),
-        closed_at: new Date().toISOString(),
-      });
-      // A liquidation is a completed trade too: record it so it shows in
-      // Trade History (with its fee) instead of vanishing silently.
-      await store.recordTrade({
-        uid: pos.uid, symbol: pos.symbol,
-        side: pos.side === 'long' ? 'sell' : 'buy',
-        price: pos.liquidation_price, qty: pos.qty,
-        fee: fee.toString(), total: qty.mul(D(pos.liquidation_price)).toString(),
-        pnl: pnl.minus(fee).toString(),
-      });
-      tradeEvents.push('futures_liquidated', {
-        uid: pos.uid, symbol: pos.symbol, side: pos.side,
-        leverage: pos.leverage, qty: pos.qty,
-        entry_price: pos.entry_price, liquidation_price: pos.liquidation_price,
-        margin: pos.margin,
-        realized_pnl: pnl.minus(fee).toString(),
-      });
-      console.log(`[engine] LIQUIDATED position #${pos.id} ${pos.symbol} ${pos.side} @ ${pos.liquidation_price}`);
     } catch (err) {
-      console.error(`[engine] failed to liquidate position #${pos.id}:`, err.message);
+      console.error(`[engine] failed to settle position #${pos.id}:`, err.message);
     }
   }
 }
@@ -107,4 +146,4 @@ async function run(store, prices) {
   await checkLiquidations(store, prices);
 }
 
-module.exports = { baseAsset, matchLimitOrders, checkLiquidations, run };
+module.exports = { baseAsset, tryFillOrder, matchLimitOrders, checkLiquidations, triggerOf, settlement, closingTrade, run };
