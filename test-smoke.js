@@ -126,11 +126,13 @@ async function api(path, opts = {}) {
       `expected ~${expectedUsdt.toFixed(2)} got ${balAfterBuy.balances.USDT}`
     );
 
-    // Limit buy far below market -> stays open; then cancel -> refund
+    // Limit buy far below market -> stays open; then cancel -> refund.
+    // Price must stay inside the 0.2x–5x validation band, so use 0.5x the
+    // live mark (the old hardcoded 1000 was rejected as too far below).
     const limit = await api('/api/spot/order', {
       user: true,
       method: 'POST',
-      body: JSON.stringify({ symbol: 'BTCUSDT', side: 'buy', type: 'limit', qty: '0.01', price: '1000' }),
+      body: JSON.stringify({ symbol: 'BTCUSDT', side: 'buy', type: 'limit', qty: '0.01', price: String(Math.floor(btcPrice * 0.5)) }),
     });
     check('limit order placed (open)', limit.filled === false && limit.order.status === 'open');
     const orders = await api('/api/spot/orders?symbol=BTCUSDT', { user: true });
