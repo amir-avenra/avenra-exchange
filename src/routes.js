@@ -11,8 +11,18 @@ const { SYMBOLS, HOSTS } = require('./prices');
 const engine = require('./engine');
 const { verifyInitData, isAdminId } = require('./telegram');
 const tradeEvents = require('./events');
+const { createLimiter } = require('./ratelimit');
 
 const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP'];
+
+// Sanity limits for user input.
+const MAX_AMOUNT = D('1e12');             // no single order/amount may exceed this
+const QTY_DP = 8;                         // quantities are stored with 8 decimals
+const MIN_BUY_NOTIONAL = D(1);            // 1 USDT minimum for buys / opens
+const MAX_OPEN_POSITIONS = 50;            // per user
+const MAX_OPEN_ORDERS = 100;              // per user
+const ADMIN_CREDIT_MAX = { USDT: D('1000000'), BTC: D('100'), ETH: D('1000'), BNB: D('5000'), SOL: D('50000'), XRP: D('1000000') };
+const KLINE_INTERVALS = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1M'];
 
 function createRouter(store, prices) {
   const router = express.Router();
@@ -22,13 +32,41 @@ function createRouter(store, prices) {
   // (and the admin) is identified by their numeric Telegram id, as the
   // account uid "tg:<id>". There is no legacy UID anymore.
   // Returns { uid, tgId, tgUser, isAdmin } or { error: { status, message } }.
+  // Verified initData is cached for a short time: the HMAC is cheap, but the
+  // app polls many endpoints per second per user.
+  const authCache = new Map(); // initData -> { v, exp }
+  function verifyCached(initData) {
+    const hit = authCache.get(initData);
+    const now = Date.now();
+    if (hit && hit.exp > now) return hit.v;
+    const v = verifyInitData(initData, process.env.TELEGRAM_BOT_TOKEN);
+    if (v.ok) {
+      if (authCache.size > 5000) authCache.clear();
+      authCache.set(initData, { v, exp: now + 5 * 60 * 1000 });
+    }
+    return v;
+  }
+
+  // Money-moving calls: 30 per 10 s per user. Reads: 240 per minute per user.
+  const tradeLimit = createLimiter({ windowMs: 10000, max: 30 });
+  const readLimit = createLimiter({ windowMs: 60000, max: 240 });
+  const marketLimit = createLimiter({ windowMs: 60000, max: 240 });
+  const adminLimit = createLimiter({ windowMs: 60000, max: 60 });
+  function limited(limiter, key, res) {
+    const r = limiter(key);
+    if (r.ok) return false;
+    res.set('Retry-After', String(r.retryAfter));
+    res.status(429).json({ error: 'Too many requests, slow down' });
+    return true;
+  }
+
   function resolveIdentity(req) {
     const initData = req.get('X-Telegram-Init-Data');
     if (!initData) {
       return { error: { status: 401, message: 'Telegram auth required' } };
     }
-    const v = verifyInitData(initData, process.env.TELEGRAM_BOT_TOKEN);
-    if (!v.ok) return { error: { status: 401, message: 'Invalid Telegram auth: ' + v.error } };
+    const v = verifyCached(initData);
+    if (!v.ok) return { error: { status: 401, message: 'Invalid Telegram auth' } };
     const tgId = String(v.user.id);
     const uid = 'tg:' + tgId;
     tradeEvents.setProfile(uid, v.user);
@@ -56,12 +94,14 @@ function createRouter(store, prices) {
     return Number(D(part).div(w).mul(100).toString());
   }
 
-  function requireIdentity(req, res) {
+  // kind: 'trade' (money-moving, strict limit) or 'read'.
+  function requireIdentity(req, res, kind = 'read') {
     const id = resolveIdentity(req);
     if (id.error) {
       res.status(id.error.status).json({ error: id.error.message });
       return null;
     }
+    if (limited(kind === 'trade' ? tradeLimit : readLimit, id.uid, res)) return null;
     return id;
   }
 
@@ -73,12 +113,13 @@ function createRouter(store, prices) {
       res.status(401).json({ error: 'Telegram auth required for admin' });
       return null;
     }
-    const v = verifyInitData(initData, process.env.TELEGRAM_BOT_TOKEN);
+    const v = verifyCached(initData);
     if (!v.ok) {
-      res.status(401).json({ error: 'Invalid Telegram auth: ' + v.error });
+      res.status(401).json({ error: 'Invalid Telegram auth' });
       return null;
     }
     const tgId = String(v.user.id);
+    if (limited(adminLimit, 'a:' + tgId, res)) return null;
     if (!isAdminId(tgId)) {
       res.status(403).json({ error: 'admin only' });
       return null;
@@ -94,8 +135,51 @@ function createRouter(store, prices) {
     } catch {
       return null;
     }
-    if (!d.isFinite() || d.lte(0)) return null;
+    if (!d.isFinite() || d.lte(0) || d.gt(MAX_AMOUNT) || d.decimalPlaces() > 18) return null;
     return d;
+  }
+
+  // Quantities are floored to 8 decimals so stored values never overflow
+  // NUMERIC(36,18) and totals always match what was charged.
+  const roundQty = (d) => d.toDecimalPlaces(QTY_DP, 1 /* ROUND_DOWN */);
+
+  // Store errors that are the user's fault -> 400; anything else -> 500.
+  function fail(res, err) {
+    if (err && err.code === 'INSUFFICIENT') {
+      return res.status(400).json({ error: err.asset === 'USDT' ? 'Insufficient USDT balance' : `Insufficient ${err.asset} balance` });
+    }
+    throw err;
+  }
+
+  // Validate optional take-profit / stop-loss prices against the side, the
+  // reference price and the liquidation price. Returns { tp, sl } (strings or
+  // null) or { error }. `undefined` input = not provided, '' / null = clear.
+  function parseProtection(side, ref, liq, rawTp, rawSl) {
+    const out = { tp: null, sl: null };
+    const long = side === 'long';
+    const one = (raw, name) => {
+      if (raw == null || String(raw).trim() === '') return null;
+      const d = parseAmount(raw);
+      if (!d) throw new Error(`${name} must be a positive price`);
+      return d;
+    };
+    try {
+      const tp = one(rawTp, 'Take-profit');
+      const sl = one(rawSl, 'Stop-loss');
+      const r = D(ref);
+      if (tp && (long ? tp.lte(r) : tp.gte(r))) throw new Error(`Take-profit must be ${long ? 'above' : 'below'} the current price`);
+      if (sl && (long ? sl.gte(r) : sl.lte(r))) throw new Error(`Stop-loss must be ${long ? 'below' : 'above'} the current price`);
+      if (sl && (long ? sl.lte(liq) : sl.gte(liq))) throw new Error('Stop-loss is beyond the liquidation price');
+      out.tp = tp ? tp.toString() : null;
+      out.sl = sl ? sl.toString() : null;
+    } catch (e) { return { error: e.message }; }
+    return out;
+  }
+
+  async function markOf(symbol) {
+    let mark = prices.getPrice(symbol);
+    if (!mark) mark = await prices.fetchOnce(symbol);
+    return mark;
   }
 
   function validSymbol(symbol) {
@@ -107,71 +191,80 @@ function createRouter(store, prices) {
     res.json({ prices: prices.getAll() });
   });
 
-  // Fetch from Binance, racing both hosts in parallel and taking the first
-  // success. The old sequential fallback could take 20s + 20s = 40s, which
-  // exceeded the browser's 25s timeout — on a slow VPN the fast host's
-  // answer was thrown away because the client had already given up.
-  // Parallel: worst case is now the slower host's 20s, inside the 25s.
-  async function fetchBinance(pathWithQuery) {
-    const attempts = HOSTS.map(async (host) => {
-      const r = await fetch(`${host}${pathWithQuery}`, { signal: AbortSignal.timeout(20000) });
-      if (!r.ok) throw new Error(`Binance HTTP ${r.status}`);
-      return r.json();
-    });
+  // Binance proxy with a tiny TTL cache + in-flight coalescing: 100 users
+  // polling the same order book cost ONE upstream request per second, and a
+  // slow upstream can no longer pile up requests.
+  const cache = new Map(); // key -> { ts, data } | { pending: Promise }
+  async function fetchBinance(pathWithQuery, ttlMs = 1000) {
+    const hit = cache.get(pathWithQuery);
+    const now = Date.now();
+    if (hit && hit.data !== undefined && now - hit.ts < ttlMs) return hit.data;
+    if (hit && hit.pending) return hit.pending;
+    const pending = (async () => {
+      const attempts = HOSTS.map(async (host) => {
+        const r = await fetch(`${host}${pathWithQuery}`, { signal: AbortSignal.timeout(8000) });
+        if (!r.ok) throw new Error(`Binance HTTP ${r.status}`);
+        return r.json();
+      });
+      return Promise.any(attempts);
+    })();
+    cache.set(pathWithQuery, { ...(hit || {}), pending });
     try {
-      return await Promise.any(attempts);
-    } catch (agg) {
-      const first = agg && Array.isArray(agg.errors) && agg.errors[0];
-      throw first || agg;
+      const data = await pending;
+      cache.set(pathWithQuery, { ts: Date.now(), data });
+      if (cache.size > 200) for (const k of cache.keys()) { cache.delete(k); if (cache.size < 100) break; }
+      return data;
+    } catch (err) {
+      if (hit && hit.data !== undefined) { cache.set(pathWithQuery, hit); return hit.data; } // serve stale on error
+      cache.delete(pathWithQuery);
+      throw err;
     }
   }
 
-  // Proxy Binance klines (avoids browser CORS/region issues for some users).
-  router.get('/market/klines', asyncHandler(async (req, res) => {
-    const { symbol, interval = '1m', limit = 200 } = req.query;
-    if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
-    const params = new URLSearchParams({ symbol, interval, limit: String(Math.min(Number(limit) || 200, 1000)) });
+  async function proxyBinance(res, binancePath, params, ttlMs) {
     try {
-      return res.json(await fetchBinance(`/api/v3/klines?${params}`));
+      return res.json(await fetchBinance(`${binancePath}?${params}`, ttlMs));
     } catch (err) {
-      return res.status(502).json({ error: 'Binance unreachable', detail: String(err && err.message) });
+      console.error('[binance proxy]', binancePath, err && err.message);
+      return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
     }
+  }
+
+  // Public market data is rate limited per IP.
+  router.use('/market', (req, res, next) => {
+    if (limited(marketLimit, 'ip:' + req.ip, res)) return;
+    next();
+  });
+
+  router.get('/market/klines', asyncHandler(async (req, res) => {
+    const { symbol } = req.query;
+    const interval = req.query.interval || '1m';
+    if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
+    if (!KLINE_INTERVALS.includes(interval)) return res.status(400).json({ error: 'invalid interval' });
+    const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 200, 1), 1000);
+    const params = new URLSearchParams({ symbol, interval, limit: String(limit) });
+    await proxyBinance(res, '/api/v3/klines', params, 2000);
   }));
 
-  // Shared helper for the /market/* Binance proxies below: try each Binance
-  // host in turn and return the first successful response.
-  async function proxyBinance(res, binancePath, params) {
-    try {
-      return res.json(await fetchBinance(`${binancePath}?${params}`));
-    } catch (err) {
-      return res.status(502).json({ error: 'Binance unreachable', detail: String(err && err.message) });
-    }
-  }
-
-  // Proxy Binance order-book snapshot (REST; the page polls this instead of
-  // the Binance websocket, which is blocked on some visitor networks).
+  // Order-book snapshot (REST; the page polls this instead of the Binance
+  // websocket, which is blocked on some visitor networks).
   router.get('/market/depth', asyncHandler(async (req, res) => {
     const { symbol } = req.query;
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
-    // Binance only accepts these depth limits; snap to the nearest allowed one.
     const allowed = [5, 10, 20, 50, 100, 500, 1000];
     const wanted = Number(req.query.limit) || 20;
     const limit = allowed.find((v) => v >= wanted) || 1000;
-    const params = new URLSearchParams({ symbol, limit: String(limit) });
-    await proxyBinance(res, '/api/v3/depth', params);
+    await proxyBinance(res, '/api/v3/depth', new URLSearchParams({ symbol, limit: String(limit) }), 1000);
   }));
 
-  // Proxy Binance recent aggregated trades.
   router.get('/market/aggTrades', asyncHandler(async (req, res) => {
     const { symbol } = req.query;
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
-    const limit = Math.min(Math.max(Number(req.query.limit) || 30, 1), 1000);
-    const params = new URLSearchParams({ symbol, limit: String(limit) });
-    await proxyBinance(res, '/api/v3/aggTrades', params);
+    const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 30, 1), 1000);
+    await proxyBinance(res, '/api/v3/aggTrades', new URLSearchParams({ symbol, limit: String(limit) }), 1000);
   }));
 
-  // Proxy Binance 24hr ticker(s). Accepts symbols=<JSON array> like the
-  // Binance API, or a single symbol=<SYMBOL>.
+  // 24h ticker(s): symbols=<JSON array> like the Binance API, or symbol=<SYMBOL>.
   router.get('/market/ticker24', asyncHandler(async (req, res) => {
     let symbols;
     if (req.query.symbols) {
@@ -183,14 +276,14 @@ function createRouter(store, prices) {
       if (!Array.isArray(symbols) || !symbols.length || !symbols.every((s) => validSymbol(s))) {
         return res.status(400).json({ error: 'invalid symbol in symbols' });
       }
+      symbols = [...new Set(symbols)].sort();
     } else if (req.query.symbol) {
       if (!validSymbol(req.query.symbol)) return res.status(400).json({ error: 'invalid symbol' });
       symbols = [req.query.symbol];
     } else {
       return res.status(400).json({ error: 'symbols or symbol required' });
     }
-    const params = new URLSearchParams({ symbols: JSON.stringify(symbols) });
-    await proxyBinance(res, '/api/v3/ticker/24hr', params);
+    await proxyBinance(res, '/api/v3/ticker/24hr', new URLSearchParams({ symbols: JSON.stringify(symbols) }), 2000);
   }));
 
   // ---- account / balances -------------------------------------------------
@@ -217,62 +310,44 @@ function createRouter(store, prices) {
 
   // ---- spot ---------------------------------------------------------------
   router.post('/spot/order', asyncHandler(async (req, res) => {
-    const id = requireIdentity(req, res);
+    const id = requireIdentity(req, res, 'trade');
     if (!id) return;
     const uid = id.uid;
-    const { symbol, side, type } = req.body;
+    const { symbol, side, type } = req.body || {};
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
     if (!['buy', 'sell'].includes(side)) return res.status(400).json({ error: 'side must be buy or sell' });
     if (!['market', 'limit'].includes(type)) return res.status(400).json({ error: 'type must be market or limit' });
-    const qty = parseAmount(req.body.qty, 'qty');
-    if (!qty) return res.status(400).json({ error: 'qty must be a positive number' });
+    const rawQty = parseAmount(req.body.qty, 'qty');
+    if (!rawQty) return res.status(400).json({ error: 'qty must be a positive number' });
+    const qty = roundQty(rawQty);
+    if (qty.lte(0)) return res.status(400).json({ error: 'qty is too small' });
 
     const base = engine.baseAsset(symbol);
     await store.ensureAccount(uid);
 
     if (type === 'market') {
-      let mark = prices.getPrice(symbol);
-      if (!mark) mark = await prices.fetchOnce(symbol);
+      const mark = await markOf(symbol);
       if (!mark) return res.status(503).json({ error: 'Price unavailable, try again in a moment' });
 
       const price = D(mark);
       const notional = qty.mul(price);
-      const fee = notional.mul(SPOT_FEE_RATE); // KCEX spot fee is 0%
-      // Balances BEFORE the trade, so the admin alert can say what % of
-      // the user's balance this trade used.
+      if (side === 'buy' && notional.lt(MIN_BUY_NOTIONAL)) return res.status(400).json({ error: 'Minimum order is 1 USDT' });
+      const fee = notional.mul(SPOT_FEE_RATE);
+      // Balance BEFORE the trade, so the admin alert can say what % of it was used.
       const before = await store.getBalances(uid);
-      let balancePct = null;
-      let balanceAsset = null;
-
-      if (side === 'buy') {
-        const total = notional.plus(fee);
-        try {
-          await store.adjustBalance(uid, 'USDT', total.neg().toString());
-        } catch {
-          return res.status(400).json({ error: 'Insufficient USDT balance' });
-        }
-        await store.adjustBalance(uid, base, qty.toString());
-        balancePct = pctOf(total, before.USDT);
-        balanceAsset = 'USDT';
-      } else {
-        try {
-          await store.adjustBalance(uid, base, qty.neg().toString());
-        } catch {
-          return res.status(400).json({ error: `Insufficient ${base} balance` });
-        }
-        await store.adjustBalance(uid, 'USDT', notional.minus(fee).toString());
-        balancePct = pctOf(qty, before[base]);
-        balanceAsset = base;
-      }
-      const trade = await store.recordTrade({
-        uid, symbol, side,
-        price: price.toString(), qty: qty.toString(),
-        fee: fee.toString(), total: notional.toString(),
-      });
+      let trade;
+      try {
+        trade = await store.marketSpot({
+          uid, symbol, side, base,
+          qty: qty.toString(), price: price.toString(),
+          fee: fee.toString(), total: notional.toString(),
+        });
+      } catch (err) { return fail(res, err); }
       tradeEvents.push('spot_fill', {
         uid, symbol, side, qty: qty.toString(),
         price: price.toString(), total: notional.toString(), fee: fee.toString(),
-        balance_pct: balancePct, balance_asset: balanceAsset,
+        balance_pct: side === 'buy' ? pctOf(notional.plus(fee), before.USDT) : pctOf(qty, before[base]),
+        balance_asset: side === 'buy' ? 'USDT' : base,
       });
       return res.json({ filled: true, trade, balances: await store.getBalances(uid) });
     }
@@ -280,64 +355,61 @@ function createRouter(store, prices) {
     // limit order: lock funds now, fill later when the mark price reaches it
     const limitPrice = parseAmount(req.body.price, 'price');
     if (!limitPrice) return res.status(400).json({ error: 'price must be a positive number for limit orders' });
+    const mark = await markOf(symbol);
+    if (mark) {
+      const m = D(mark);
+      if (limitPrice.lt(m.mul('0.2')) || limitPrice.gt(m.mul(5))) {
+        return res.status(400).json({ error: 'Price is too far from the market price' });
+      }
+    }
     const notional = qty.mul(limitPrice);
-    const fee = notional.mul(SPOT_FEE_RATE); // KCEX spot fee is 0%
-
+    if (side === 'buy' && notional.lt(MIN_BUY_NOTIONAL)) return res.status(400).json({ error: 'Minimum order is 1 USDT' });
+    if ((await store.getOpenSpotOrders(uid)).length >= MAX_OPEN_ORDERS) {
+      return res.status(400).json({ error: `You can have at most ${MAX_OPEN_ORDERS} open orders` });
+    }
+    const fee = notional.mul(SPOT_FEE_RATE);
+    const lockAsset = side === 'buy' ? 'USDT' : base;
+    const lockAmount = side === 'buy' ? notional.plus(fee) : qty;
     let order;
-    if (side === 'buy') {
-      const lock = notional.plus(fee);
-      try {
-        await store.adjustBalance(uid, 'USDT', lock.neg().toString());
-      } catch {
-        return res.status(400).json({ error: 'Insufficient USDT balance' });
-      }
-      order = await store.createSpotOrder({
-        uid, symbol, side, type, price: limitPrice.toString(), qty: qty.toString(),
-        locked_asset: 'USDT', locked_amount: lock.toString(),
+    try {
+      order = await store.placeLimitOrder({
+        uid, symbol, side, price: limitPrice.toString(), qty: qty.toString(),
+        lockAsset, lockAmount: lockAmount.toString(),
       });
-    } else {
-      try {
-        await store.adjustBalance(uid, base, qty.neg().toString());
-      } catch {
-        return res.status(400).json({ error: `Insufficient ${base} balance` });
-      }
-      order = await store.createSpotOrder({
-        uid, symbol, side, type, price: limitPrice.toString(), qty: qty.toString(),
-        locked_asset: base, locked_amount: qty.toString(),
-      });
-    }
+    } catch (err) { return fail(res, err); }
 
-    // A limit that already crosses the market fills immediately.
-    await engine.matchLimitOrders(store, prices);
-    const fresh = await store.getSpotOrder(order.id);
-    if (fresh.status === 'filled') {
-      tradeEvents.push('spot_fill', {
-        uid, symbol, side, qty: qty.toString(),
-        price: limitPrice.toString(), total: notional.toString(), fee: fee.toString(),
-      });
+    // A limit that already crosses the market fills immediately (only THIS
+    // order is tried — the engine loop owns the rest of the book).
+    try { await engine.tryFillOrder(store, prices, order); } catch (err) {
+      console.error('[spot] immediate fill failed:', err.message);
     }
+    const fresh = await store.getSpotOrder(order.id);
     res.json({ filled: fresh.status === 'filled', order: fresh, balances: await store.getBalances(uid) });
   }));
 
   router.post('/spot/cancel', asyncHandler(async (req, res) => {
-    const id = requireIdentity(req, res);
+    const id = requireIdentity(req, res, 'trade');
     if (!id) return;
     const uid = id.uid;
-    const order = await store.getSpotOrder(req.body.orderId);
-    if (!order || order.uid !== uid) return res.status(404).json({ error: 'order not found' });
-    if (order.status !== 'open') return res.status(400).json({ error: `order is ${order.status}` });
-    if (order.locked_asset && order.locked_amount) {
-      await store.adjustBalance(uid, order.locked_asset, order.locked_amount);
+    const orderId = Number(req.body && req.body.orderId);
+    if (!Number.isInteger(orderId) || orderId < 1) return res.status(400).json({ error: 'orderId required' });
+    // Atomic: marks it cancelled AND refunds in one step; null means it was
+    // not open (already filled by the engine, already cancelled, or not yours).
+    const cancelled = await store.cancelSpotOrder(uid, orderId);
+    if (!cancelled) {
+      const order = await store.getSpotOrder(orderId);
+      if (!order || order.uid !== uid) return res.status(404).json({ error: 'order not found' });
+      return res.status(400).json({ error: `order is ${order.status}` });
     }
-    const updated = await store.updateSpotOrder(order.id, { status: 'cancelled' });
-    res.json({ order: updated, balances: await store.getBalances(uid) });
+    res.json({ order: cancelled, balances: await store.getBalances(uid) });
   }));
 
   router.get('/spot/orders', asyncHandler(async (req, res) => {
     const id = requireIdentity(req, res);
     if (!id) return;
     const uid = id.uid;
-    const orders = await store.getOpenSpotOrders(uid, req.query.symbol || undefined);
+    const sym = req.query.symbol && validSymbol(req.query.symbol) ? req.query.symbol : undefined;
+    const orders = await store.getOpenSpotOrders(uid, sym);
     res.json({ orders });
   }));
 
@@ -345,30 +417,26 @@ function createRouter(store, prices) {
     const id = requireIdentity(req, res);
     if (!id) return;
     const uid = id.uid;
-    const trades = await store.getTrades(uid, req.query.symbol || undefined, Math.min(Number(req.query.limit) || 50, 200));
+    const sym = req.query.symbol && validSymbol(req.query.symbol) ? req.query.symbol : undefined;
+    const trades = await store.getTrades(uid, sym, Math.min(Math.max(Math.floor(Number(req.query.limit)) || 50, 1), 200));
     res.json({ trades });
   }));
 
   // ---- futures ------------------------------------------------------------
   router.post('/futures/open', asyncHandler(async (req, res) => {
-    const id = requireIdentity(req, res);
+    const id = requireIdentity(req, res, 'trade');
     if (!id) return;
     const uid = id.uid;
-    const { symbol, side } = req.body;
+    const { symbol, side } = req.body || {};
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
     if (!['long', 'short'].includes(side)) return res.status(400).json({ error: 'side must be long or short' });
     const leverage = Number(req.body.leverage);
     if (!Number.isInteger(leverage) || leverage < 1 || leverage > 50) {
       return res.status(400).json({ error: 'leverage must be an integer 1-50' });
     }
-    // The client sends the USDT amount the user typed (the TOTAL it is
-    // willing to commit: margin + fee). qty is accepted too for backward
-    // compatibility (smoke test, old clients). When amount is given it
-    // wins: qty is derived from it at the LIVE entry price, so
-    // margin + fee == amount exactly — the order can never be rejected
-    // for a few cents of price movement, or for the fee on top of the
-    // margin (the old failure: a $100 amount needed $100.20 because the
-    // 0.01% taker fee was charged on top of the $100 margin).
+    // The client sends the USDT amount the user typed (the TOTAL it is willing
+    // to commit: margin + fee). qty is accepted too for backward compatibility.
+    // When amount is given, qty is derived from it at the LIVE entry price.
     let amount = null;
     let qty = null;
     if (req.body.amount != null && String(req.body.amount).trim() !== '') {
@@ -381,39 +449,44 @@ function createRouter(store, prices) {
     }
     if (!amount && !qty) return res.status(400).json({ error: 'amount or qty required' });
 
-    let mark = prices.getPrice(symbol);
-    if (!mark) mark = await prices.fetchOnce(symbol);
+    const mark = await markOf(symbol);
     if (!mark) return res.status(503).json({ error: 'Price unavailable, try again in a moment' });
 
     const entry = D(mark);
-    let margin;
-    let fee;
     if (amount) {
-      // notional = amount / (1/leverage + feeRate) so that
-      // margin (= notional/leverage) + fee (= notional*feeRate) == amount.
-      const notional = amount.div(D(1).div(leverage).plus(FUTURES_TAKER_FEE_RATE));
-      qty = notional.div(entry);
-      margin = notional.div(leverage);
-      fee = notional.mul(FUTURES_TAKER_FEE_RATE);
-    } else {
-      const notional = qty.mul(entry);
-      margin = notional.div(leverage);
-      fee = notional.mul(FUTURES_TAKER_FEE_RATE);
+      // notional = amount / (1/leverage + feeRate): margin + fee == amount.
+      qty = amount.div(D(1).div(leverage).plus(FUTURES_TAKER_FEE_RATE)).div(entry);
     }
+    qty = roundQty(qty); // floor: the user is never charged more than they typed
+    if (qty.lte(0)) return res.status(400).json({ error: 'amount is too small' });
+    const notional = qty.mul(entry);
+    const margin = notional.div(leverage);
+    const fee = notional.mul(FUTURES_TAKER_FEE_RATE);
+    if (margin.plus(fee).lt(MIN_BUY_NOTIONAL)) return res.status(400).json({ error: 'Minimum margin is 1 USDT' });
+
+    const liqPx = liquidationPrice(side, entry, leverage);
+    const prot = parseProtection(side, entry, liqPx, req.body.tp, req.body.sl);
+    if (prot.error) return res.status(400).json({ error: prot.error });
+
     await store.ensureAccount(uid);
-    // Balance BEFORE the margin is locked, for the admin alert's % figure.
-    const before = await store.getBalances(uid);
-    try {
-      await store.adjustBalance(uid, 'USDT', margin.plus(fee).neg().toString());
-    } catch {
-      return res.status(400).json({ error: 'Insufficient USDT balance for margin' });
+    if ((await store.getOpenPositions(uid)).length >= MAX_OPEN_POSITIONS) {
+      return res.status(400).json({ error: `You can have at most ${MAX_OPEN_POSITIONS} open positions` });
     }
-    const position = await store.createPosition({
-      uid, symbol, side, leverage,
-      entry_price: entry.toString(), qty: qty.toString(),
-      margin: margin.toString(),
-      liquidation_price: liquidationPrice(side, entry, leverage),
-    });
+    const before = await store.getBalances(uid);
+    let position;
+    try {
+      position = await store.openFutures({
+        uid, symbol, side, leverage,
+        entry_price: entry.toString(), qty: qty.toString(),
+        margin: margin.toString(),
+        liquidation_price: liqPx,
+        tp_price: prot.tp, sl_price: prot.sl,
+        cost: margin.plus(fee).toString(),
+      });
+    } catch (err) {
+      if (err && err.code === 'INSUFFICIENT') return res.status(400).json({ error: 'Insufficient USDT balance for margin' });
+      throw err;
+    }
     tradeEvents.push('futures_open', {
       uid, symbol, side, leverage,
       qty: qty.toString(), entry_price: entry.toString(),
@@ -424,55 +497,98 @@ function createRouter(store, prices) {
   }));
 
   router.post('/futures/close', asyncHandler(async (req, res) => {
-    const id = requireIdentity(req, res);
+    const id = requireIdentity(req, res, 'trade');
     if (!id) return;
     const uid = id.uid;
-    const position = await store.getPosition(req.body.positionId);
+    const positionId = Number(req.body && req.body.positionId);
+    if (!Number.isInteger(positionId) || positionId < 1) return res.status(400).json({ error: 'positionId required' });
+    const position = await store.getPosition(positionId);
     if (!position || position.uid !== uid) return res.status(404).json({ error: 'position not found' });
     if (position.status !== 'open') return res.status(400).json({ error: `position is ${position.status}` });
 
-    let mark = prices.getPrice(position.symbol);
-    if (!mark) mark = await prices.fetchOnce(position.symbol);
+    const mark = await markOf(position.symbol);
     if (!mark) return res.status(503).json({ error: 'Price unavailable, try again in a moment' });
 
-    const pnl = unrealizedPnl(position, mark);
-    // KCEX taker fee (0.01% of the closing notional) — was 0.1%.
-    const fee = D(position.qty).mul(D(mark)).mul(FUTURES_TAKER_FEE_RATE);
-    const realized = pnl.minus(fee);
-    const credit = D(position.margin).plus(realized);
-    const creditClamped = credit.isNegative() ? D(0) : credit;
-    if (creditClamped.gt(0)) {
-      await store.adjustBalance(uid, 'USDT', creditClamped.toString());
-    }
-    const updated = await store.updatePosition(position.id, {
-      status: 'closed',
-      realized_pnl: realized.toString(),
-      closed_at: new Date().toISOString(),
+    const s = engine.settlement(position, mark);
+    // Atomic + exactly-once: if the engine liquidated it (or a double tap
+    // closed it) a moment ago this returns null and nothing is credited twice.
+    const done = await store.settlePosition(position.id, {
+      uid, status: 'closed', reason: 'manual', credit: s.credit.toString(), realized: s.realized.toString(),
+      trade: engine.closingTrade(position, mark, s),
     });
-    // The close is a completed trade: record it so it shows up in Trade
-    // History (with its fee) instead of the position just lingering in
-    // the positions list. The closing side is the opposite of the
-    // position side (a long closes with a sell). A failure to record
-    // history must never fail the close itself.
-    try {
-      const closeNotional = D(position.qty).mul(D(mark));
-      await store.recordTrade({
-        uid, symbol: position.symbol,
-        side: position.side === 'long' ? 'sell' : 'buy',
-        price: D(mark).toString(), qty: position.qty,
-        fee: fee.toString(), total: closeNotional.toString(),
-        pnl: realized.toString(),
-      });
-    } catch (err) {
-      console.error(`[futures] failed to record close trade for position #${position.id}:`, err.message);
+    if (!done) {
+      const now = await store.getPosition(position.id);
+      return res.status(400).json({ error: `position is ${now ? now.status : 'closed'}` });
     }
     tradeEvents.push('futures_close', {
       uid, symbol: position.symbol, side: position.side,
       leverage: position.leverage, qty: position.qty,
       entry_price: position.entry_price, close_price: D(mark).toString(),
-      realized_pnl: realized.toString(),
+      realized_pnl: s.realized.toString(),
     });
-    res.json({ position: updated, realized_pnl: realized.toString(), fee: fee.toString(), balances: await store.getBalances(uid) });
+    res.json({ position: done.position, realized_pnl: s.realized.toString(), fee: s.fee.toString(), balances: await store.getBalances(uid) });
+  }));
+
+  // Set / change / clear take-profit and stop-loss of an open position.
+  // body: { positionId, tp, sl } — an empty value clears that side.
+  router.post('/futures/protect', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res, 'trade');
+    if (!id) return;
+    const positionId = Number(req.body && req.body.positionId);
+    if (!Number.isInteger(positionId) || positionId < 1) return res.status(400).json({ error: 'positionId required' });
+    const pos = await store.getPosition(positionId);
+    if (!pos || pos.uid !== id.uid) return res.status(404).json({ error: 'position not found' });
+    if (pos.status !== 'open') return res.status(400).json({ error: `position is ${pos.status}` });
+    const mark = await markOf(pos.symbol);
+    if (!mark) return res.status(503).json({ error: 'Price unavailable, try again in a moment' });
+    const prot = parseProtection(pos.side, mark, pos.liquidation_price, req.body.tp, req.body.sl);
+    if (prot.error) return res.status(400).json({ error: prot.error });
+    const updated = await store.setProtection(id.uid, positionId, prot.tp, prot.sl);
+    if (!updated) return res.status(400).json({ error: 'position is no longer open' });
+    res.json({ position: updated });
+  }));
+
+  // Every balance change (the journal). Optional ?asset=USDT&limit=50
+  router.get('/ledger', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const asset = ASSETS.includes(req.query.asset) ? req.query.asset : undefined;
+    const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 50, 1), 200);
+    res.json({ entries: await store.getLedger(id.uid, limit, asset) });
+  }));
+
+  // Portfolio value over time. Each call records a point (at most one per 5
+  // minutes) so the curve builds as the user uses the app.
+  const RANGES = { '1d': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 };
+  router.get('/portfolio/history', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const range = RANGES[req.query.range] ? req.query.range : '1d';
+    await store.ensureAccount(id.uid);
+    const [balances, open] = await Promise.all([store.getBalances(id.uid), store.getOpenPositions(id.uid)]);
+    let value = D(0);
+    let complete = true;
+    for (const [asset, amount] of Object.entries(balances)) {
+      if (asset === 'USDT') { value = value.plus(amount); continue; }
+      const px = prices.getPrice(asset + 'USDT');
+      if (!px) { complete = false; continue; }
+      value = value.plus(D(amount).mul(px));
+    }
+    for (const p of open) {
+      const mk = prices.getPrice(p.symbol);
+      if (!mk) { complete = false; continue; }
+      value = value.plus(D(p.margin)).plus(unrealizedPnl(p, mk));
+    }
+    // Never record a partial value (a missing quote would look like a crash).
+    if (complete) await store.snapshotIfDue(id.uid, value.toDecimalPlaces(2).toString());
+    const points = await store.getSnapshots(id.uid, Date.now() - RANGES[range]);
+    const first = points.length ? Number(points[0].value) : null;
+    const now = Number(value.toString());
+    res.json({
+      range, points, current: complete ? value.toDecimalPlaces(2).toString() : null,
+      change: first != null && complete ? now - first : null,
+      change_pct: first ? ((now - first) / first) * 100 : null,
+    });
   }));
 
   router.get('/futures/positions', asyncHandler(async (req, res) => {
@@ -520,56 +636,42 @@ function createRouter(store, prices) {
   router.post('/admin/credit', asyncHandler(async (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
-    const uid = normalizeTargetUid(req.body.uid);
-    if (typeof uid !== 'string' || !uid) return res.status(400).json({ error: 'uid required' });
+    const uid = normalizeTargetUid(req.body && req.body.uid);
+    if (!/^tg:\d{1,15}$/.test(uid)) return res.status(400).json({ error: 'uid must be a numeric Telegram id' });
     const { asset } = req.body;
     if (!ASSETS.includes(asset)) return res.status(400).json({ error: 'invalid asset' });
     const amount = parseAmount(req.body.amount, 'amount');
     if (!amount) return res.status(400).json({ error: 'amount must be a positive number' });
-    await store.ensureAccount(uid);
-    const balance = await store.adjustBalance(uid, asset, amount.toString());
+    if (amount.gt(ADMIN_CREDIT_MAX[asset])) {
+      return res.status(400).json({ error: `Max ${ADMIN_CREDIT_MAX[asset].toString()} ${asset} per credit` });
+    }
+    const balance = await store.adminCredit(uid, asset, amount.toString(), admin.uid);
+    // adminCredit records the audit itself (same transaction in store-pg),
+    // so there is no separate audit call that could fail after the money moved.
+    console.log(`[admin] ${admin.uid} credited ${amount} ${asset} to ${uid}`);
     res.json({ uid, asset, balance, balances: await store.getBalances(uid) });
   }));
 
-  // All users, with balances and activity counts (newest first).
+  // All users, with balances and activity counts (newest first). One query.
   router.get('/admin/users', asyncHandler(async (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
-    const accounts = await store.listAccounts();
-    const users = [];
-    for (const a of accounts) {
-      users.push({
-        uid: a.uid,
-        created_at: a.created_at,
-        telegram_id: tgIdOf(a.uid),
-        telegram: tradeEvents.getProfile(a.uid),
-        balances: await store.getBalances(a.uid),
-        open_positions: (await store.getOpenPositions(a.uid)).length,
-        trades: await store.countTrades(a.uid),
-      });
-    }
-    res.json({ users });
+    const rows = await store.listUsersSummary(500);
+    res.json({
+      users: rows.map((u) => ({
+        uid: u.uid, created_at: u.created_at,
+        telegram_id: tgIdOf(u.uid),
+        telegram: tradeEvents.getProfile(u.uid),
+        balances: u.balances, open_positions: u.open_positions, trades: u.trades,
+      })),
+    });
   }));
 
-  // Totals for the admin dashboard.
+  // Totals for the admin dashboard (aggregated in the database).
   router.get('/admin/overview', asyncHandler(async (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
-    const accounts = await store.listAccounts();
-    let totalUsdt = D(0);
-    for (const a of accounts) {
-      const balances = await store.getBalances(a.uid);
-      if (balances.USDT) totalUsdt = totalUsdt.plus(D(balances.USDT));
-    }
-    const openPositions = await store.listOpenPositions();
-    let totalTrades = 0;
-    for (const a of accounts) totalTrades += await store.countTrades(a.uid);
-    res.json({
-      users: accounts.length,
-      total_usdt_balances: totalUsdt.toString(),
-      open_positions: openPositions.length,
-      total_trades: totalTrades,
-    });
+    res.json(await store.overview());
   }));
 
   // All open positions across users, with live mark price and unrealized
