@@ -7,14 +7,24 @@ const HOSTS = ['https://api.binance.com', 'https://data-api.binance.vision'];
 
 const cache = {}; // symbol -> { price: string, ts: number }
 
+// A price older than this is treated as unknown: trading or liquidating on a
+// stale quote (feed down) would be wrong in either direction.
+const MAX_AGE_MS = 30000;
+
 function getPrice(symbol) {
-  return cache[symbol] ? cache[symbol].price : null;
+  const c = cache[symbol];
+  return c && Date.now() - c.ts < MAX_AGE_MS ? c.price : null;
 }
 
 function getAll() {
   const out = {};
-  for (const s of SYMBOLS) out[s] = cache[s] ? cache[s].price : null;
+  for (const s of SYMBOLS) out[s] = getPrice(s);
   return out;
+}
+
+/** true when every pair has a fresh quote */
+function isFresh() {
+  return SYMBOLS.every((s) => getPrice(s) !== null);
 }
 
 async function fetchOnce(symbol) {
@@ -54,9 +64,10 @@ async function refresh() {
   return false;
 }
 
-function start(intervalMs = 2000) {
-  refresh();
-  setInterval(refresh, intervalMs);
+// The server's engine loop calls refresh() itself (one poll per tick);
+// this only warms the cache once at boot.
+function start() {
+  return refresh();
 }
 
-module.exports = { SYMBOLS, HOSTS, getPrice, getAll, fetchOnce, refresh, start };
+module.exports = { SYMBOLS, HOSTS, getPrice, getAll, fetchOnce, refresh, start, isFresh, _cache: cache };
