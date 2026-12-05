@@ -1060,7 +1060,22 @@
     if (!qty || Number(qty) <= 0) return toast('Enter a quantity', 'err');
     if (state.spotType === 'limit' && (!price || Number(price) <= 0)) return toast('Enter a limit price', 'err');
     const btn = document.getElementById('spot-submit');
+    const isBuy = state.spotSide === 'buy';
+    const refPx = state.spotType === 'limit' ? Number(price) : spotPriceNow();
+    if (window.Polish && !(await window.Polish.confirmOrder({
+      title: `${isBuy ? 'Buy' : 'Sell'} ${BASE_OF[state.symbol]}`,
+      rows: [
+        ['Pair', state.symbol.replace('USDT', '/USDT')],
+        ['Type', state.spotType === 'limit' ? 'Limit' : 'Market'],
+        ['Quantity', `${fmtQty(state.symbol, qty)} ${BASE_OF[state.symbol]}`],
+        [state.spotType === 'limit' ? 'Limit price' : 'Est. price', refPx ? fmtPrice(state.symbol, refPx) : '—'],
+        [isBuy ? 'Est. cost' : 'Est. proceeds', refPx ? fmtUsd(Number(qty) * refPx) : '—'],
+        ['Fee', '0%'],
+      ],
+      ok: `${isBuy ? 'Buy' : 'Sell'} ${BASE_OF[state.symbol]}`, danger: !isBuy,
+    }))) return;
     btn.disabled = true;
+    btn.classList.add('loading');
     try {
       const data = await api('/api/spot/order', {
         method: 'POST',
@@ -1076,6 +1091,7 @@
       toast(err.message, 'err');
     } finally {
       btn.disabled = false;
+      btn.classList.remove('loading');
     }
   }
 
@@ -1182,19 +1198,44 @@
     if (!amount || Number(amount) <= 0) return toast('Enter an amount', 'err');
     if (!qty || Number(qty) <= 0) return toast('Enter a quantity', 'err');
     const btn = document.getElementById('fut-submit');
+    const tp = document.getElementById('fut-tp').value.trim();
+    const sl = document.getElementById('fut-sl').value.trim();
+    {
+      const mark = state.lastPrice || 0;
+      const margin = mark ? (Number(qty) * mark) / state.leverage : 0;
+      const liq = liqPreview(state.futSide, mark, state.leverage);
+      const long = state.futSide === 'long';
+      if (window.Polish && !(await window.Polish.confirmOrder({
+        title: `Open ${long ? 'Long' : 'Short'} ${BASE_OF[state.symbol]} ${state.leverage}x`,
+        text: state.leverage >= 20 ? 'High leverage: a small price move can liquidate this position.' : '',
+        rows: [
+          ['Pair', state.symbol.replace('USDT', '/USDT')],
+          ['Entry (mark)', mark ? fmtPrice(state.symbol, mark) : '—'],
+          ['Total cost (margin + fee)', fmtUsd(Number(amount))],
+          ['Margin', margin ? fmtUsd(margin) : '—'],
+          ['Est. liquidation', liq ? fmtPrice(state.symbol, liq) : '—'],
+          ...(tp ? [['Take-profit', fmtPrice(state.symbol, tp)]] : []),
+          ...(sl ? [['Stop-loss', fmtPrice(state.symbol, sl)]] : []),
+        ],
+        ok: `Open ${long ? 'Long' : 'Short'}`, danger: !long,
+      }))) return;
+    }
     btn.disabled = true;
+    btn.classList.add('loading');
     try {
       // Send the USDT amount (total cost, margin + fee): the server
       // derives the qty from it at the live entry price, so the order
       // can never fail for a few cents of fee or price movement.
       const data = await api('/api/futures/open', {
         method: 'POST',
-        body: JSON.stringify({ symbol: state.symbol, side: state.futSide, leverage: state.leverage, amount, qty }),
+        body: JSON.stringify({ symbol: state.symbol, side: state.futSide, leverage: state.leverage, amount, qty, tp: tp || undefined, sl: sl || undefined }),
       });
       const openFee = Number(amount) - Number(data.position.margin || 0);
       toast(`Position opened @ ${fmtPrice(state.symbol, data.position.entry_price)} · fee ${fmtUsd(openFee)}`);
       document.getElementById('fut-qty').value = '';
       document.getElementById('fut-usdt').value = '';
+      document.getElementById('fut-tp').value = '';
+      document.getElementById('fut-sl').value = '';
       const infoEl = document.getElementById('fut-pct-info');
       if (infoEl) infoEl.textContent = '';
       document.querySelectorAll('[data-fut-pct]').forEach((el) => el.classList.remove('type-on'));
@@ -1204,6 +1245,7 @@
       toast(err.message, 'err');
     } finally {
       btn.disabled = false;
+      btn.classList.remove('loading');
     }
   }
 
@@ -1264,6 +1306,7 @@
           <div class="pos-head">
             <div class="pos-who"><b>${p.symbol.replace('USDT', '/USDT')}</b></div>
             <span class="side-badge ${p.side === 'long' ? 'long' : 'short'}">${p.side.toUpperCase()} ${p.leverage}x</span>
+            <button class="mini-btn" data-protect-pos="${p.id}" title="Take-profit / stop-loss">TP/SL</button>
             <button class="mini-btn" data-close-pos="${p.id}">Close</button>
           </div>
           <div class="pos-nums">
@@ -1273,9 +1316,15 @@
             <div class="pos-num"><span>Qty</span><b>${fmtQty(p.symbol, p.qty)}</b></div>
             <div class="pos-num"><span>uPnL</span><b class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}</b></div>
             <div class="pos-num"><span>ROE</span><b class="${roe >= 0 ? 'up' : 'down'}">${roe >= 0 ? '+' : ''}${roe.toFixed(2)}%</b></div>
+            <div class="pos-num"><span>Take-profit</span><b class="up">${p.tp_price ? fmtPrice(p.symbol, p.tp_price) : '—'}</b></div>
+            <div class="pos-num"><span>Stop-loss</span><b class="down">${p.sl_price ? fmtPrice(p.symbol, p.sl_price) : '—'}</b></div>
           </div>
         </div>`;
       }).join('');
+      el.querySelectorAll('[data-protect-pos]').forEach((btn) => btn.addEventListener('click', () => {
+        const pos = open.find((x) => String(x.id) === btn.dataset.protectPos);
+        if (pos && window.Polish) window.Polish.protectSheet(pos, state.lastPrice);
+      }));
       el.querySelectorAll('[data-close-pos]').forEach((btn) => btn.addEventListener('click', async () => {
         try {
           const data2 = await api('/api/futures/close', { method: 'POST', body: JSON.stringify({ positionId: Number(btn.dataset.closePos) }) });
@@ -1288,6 +1337,8 @@
       }));
     } catch { /* ignore transient */ }
   }
+
+  document.addEventListener('avenra:refresh', () => { refreshPositions(); refreshBalances(); });
 
   async function refreshTrades() {
     try {
