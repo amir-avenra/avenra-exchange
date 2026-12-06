@@ -1018,7 +1018,7 @@
   // With 19 pairs the horizontal strip is not enough: tapping the pair
   // name in the header opens a searchable list (like other exchanges),
   // grouped Crypto / Commodities, with live price + 24h change.
-  const PAIR_NAMES = { XAU: 'Gold', XAG: 'Silver', WTI: 'Oil', TON: 'Toncoin', NOT: 'Notcoin' };
+  const PAIR_NAMES = { XAU: 'Gold', XAG: 'Silver', WTI: 'Oil', GRAM: 'Gram', NOT: 'Notcoin' };
   let pairPickerEl = null;
   function pairDisplayName(sym) {
     const base = BASE_OF[sym];
