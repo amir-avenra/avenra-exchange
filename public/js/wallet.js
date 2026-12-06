@@ -1,67 +1,71 @@
-// Wallet page: all balances with live USDT value.
-// Identity is the numeric Telegram id (from /api/account).
+// Wallet view: balances with live USDT value, a ring chart of the
+// allocation, and the ledger (every balance change). Runs only while the
+// Wallet tab is visible (lifecycle owned by app.js).
 (function () {
+  const $ = (id) => document.getElementById(id);
+  const COLORS = { USDT: '#2dd4a7', BTC: '#ffb340', ETH: '#7c8cff', BNB: '#ffd84d', SOL: '#c06bff', XRP: '#8fa3b8' };
+  let timers = [];
+
+  function ring(items, total) {
+    const g = $('wallet-ring');
+    if (!g) return;
+    const C = 2 * Math.PI * 48;
+    let offset = 0;
+    g.innerHTML = total > 0 ? items.filter((i) => i.value > 0.005).map((i) => {
+      const len = (i.value / total) * C;
+      const seg = `<circle cx="60" cy="60" r="48" fill="none" stroke="${COLORS[i.asset] || '#888'}" stroke-width="12" stroke-dasharray="${Math.max(0, len - 2).toFixed(2)} ${(C - Math.max(0, len - 2)).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 60 60)" stroke-linecap="butt"/>`;
+      offset += len;
+      return seg;
+    }).join('') : '';
+    const legend = $('wallet-legend');
+    if (legend) legend.innerHTML = total > 0 ? items.filter((i) => i.value > 0.005).sort((a, b) => b.value - a.value)
+      .map((i) => `<span style="--c:${COLORS[i.asset] || '#888'}">${esc(i.asset)}<b>${(i.value / total * 100).toFixed(1)}%</b></span>`).join('') : '<span class="muted">No assets yet</span>';
+  }
+
   async function refresh() {
     try {
-      const [account, prices, positions] = await Promise.all([
-        api('/api/account'),
-        api('/api/prices'),
-        api('/api/futures/positions'),
-      ]);
-      const balances = account.balances;
-      // The Admin nav item must be visible on the Wallet page too, for the
-      // admin account: without this the Admin button vanished the moment
-      // the admin opened Wallet (this page never had the item at all).
-      // A definitive non-admin response drops the persisted latch; a
-      // failed fetch leaves it alone (see admin-panel.js).
-      const nav = document.getElementById('nav-admin');
-      if (account.is_admin) {
-        // admin-panel.js is not loaded on this page, so persist the latch
-        // here too — otherwise a Wallet reload never restores the button.
-        try { localStorage.setItem('avenra_admin', '1'); } catch {}
-        if (nav) nav.classList.remove('hidden');
-      } else {
-        try { localStorage.removeItem('avenra_admin'); } catch {}
-        if (nav) nav.classList.add('hidden');
-      }
+      const [account, prices, positions] = await Promise.all([window.App.Session.get(), api('/api/prices'), api('/api/futures/positions')]);
+      const balances = account.balances || {};
+      const locked = account.locked || {};
       let total = 0;
-      // Open positions count at mark-to-market (margin + unrealized PnL),
-      // same as the header total: the margin left the USDT balance at open.
-      for (const p of (positions.open || [])) {
-        total += Number(p.margin || 0) + Number(p.unrealized_pnl || 0);
-      }
+      // Open positions count at mark-to-market (margin + unrealized PnL).
+      for (const p of (positions.open || [])) total += Number(p.margin || 0) + Number(p.unrealized_pnl || 0);
+      const items = [];
       const rows = ASSETS.map((asset) => {
-        const amount = Number(balances[asset] || 0);
+        const free = Number(balances[asset] || 0);
+        const lk = Number(locked[asset] || 0);
         const price = asset === 'USDT' ? 1 : Number(prices.prices[asset + 'USDT'] || 0);
-        const value = amount * price;
+        const value = (free + lk) * price;
         total += value;
+        items.push({ asset, value });
         return `<tr>
-          <td><b>${asset}</b></td>
-          <td>${fmtNum(amount)}</td>
+          <td><span class="asset-cell">${asset === 'USDT' ? '<i class="usdt-dot"></i>' : `<img class="coin-icon" src="/img/${asset.toLowerCase()}.svg" alt="">`}<b>${asset}</b></span></td>
+          <td>${fmtNum(free)}${lk > 0 ? `<br><small class="muted">+ ${fmtNum(lk)} in orders</small>` : ''}</td>
           <td>${asset === 'USDT' ? '$1.00' : (price ? fmtUsd(price) : '—')}</td>
           <td>${fmtUsd(value)}</td>
         </tr>`;
       }).join('');
-      document.getElementById('wallet-body').innerHTML = rows;
-      if (window.Polish) window.Polish.allocation('wallet-alloc', ASSETS.map((a) => ({ asset: a, value: Number(balances[a] || 0) * (a === 'USDT' ? 1 : Number(prices.prices[a + 'USDT'] || 0)) })));
-      document.getElementById('wallet-total-value').textContent = fmtUsd(total);
-      // Header shows the plain number + the "USDT" label next to it.
-      document.getElementById('total-balance-value').textContent = fmtNum(total, 2);
-      // Show the numeric Telegram id (tap to copy).
-      const tgId = account.tg_user ? String(account.tg_user.id) : account.uid;
-      document.getElementById('uid-value').textContent = tgId;
+      // margin locked in positions belongs to the USDT slice of the ring
+      const inPos = (positions.open || []).reduce((s, p) => s + Number(p.margin || 0) + Number(p.unrealized_pnl || 0), 0);
+      items[0].value += inPos;
+      $('wallet-body').innerHTML = rows;
+      ring(items, total);
+      $('wallet-total-value').textContent = fmtUsd(total);
+      $('total-balance-value').textContent = fmtNum(total, 2);
+      $('uid-value').textContent = account.tg_user ? String(account.tg_user.id) : account.uid;
     } catch (err) {
       toast(err.message, 'err');
     }
   }
+
   const KINDS = {
     spot_buy: 'Spot buy', spot_sell: 'Spot sell', limit_lock: 'Limit order placed', limit_fill: 'Limit order filled',
     limit_refund: 'Limit order cancelled', futures_open: 'Futures opened', futures_close: 'Futures closed',
-    liquidation: 'Liquidation', admin_credit: 'Deposit', adjust: 'Adjustment', opening: 'Opening balance',
+    liquidation: 'Liquidation', admin_credit: 'Deposit', admin_debit: 'Withdrawal (admin)', adjust: 'Adjustment', opening: 'Opening balance',
   };
   let ledgerAsset = '';
   async function loadLedger() {
-    const box = document.getElementById('ledger-list');
+    const box = $('ledger-list');
     if (!box) return;
     try {
       const d = await api('/api/ledger?limit=40' + (ledgerAsset ? '&asset=' + ledgerAsset : ''));
@@ -73,38 +77,26 @@
       }).join('');
     } catch (err) { box.innerHTML = `<p class="empty">${esc(err.message)}</p>`; }
   }
-  document.addEventListener('click', (e) => {
-    const b = e.target.closest && e.target.closest('#ledger-filter button');
-    if (!b) return;
-    ledgerAsset = b.dataset.a;
-    document.querySelectorAll('#ledger-filter button').forEach((x) => x.classList.toggle('active', x === b));
-    loadLedger();
-  });
-  window.refreshBalances = refresh;
 
   document.addEventListener('DOMContentLoaded', () => {
-    // Telegram Mini App: tell Telegram the app is ready and expand to full height.
-    try {
-      const tg = window.Telegram && window.Telegram.WebApp;
-      if (tg) { tg.ready(); tg.expand(); }
-    } catch {}
-    document.getElementById('uid-chip').addEventListener('click', () => {
-      const id = document.getElementById('uid-value').textContent;
-      navigator.clipboard?.writeText(id);
-      toast('Telegram ID copied: ' + id);
-    });
-    // Show the Admin item at once if a previous session latched it,
-    // instead of waiting for the first account fetch (slow tunnel =
-    // no button until the fetch lands).
-    try {
-      if (localStorage.getItem('avenra_admin') === '1') {
-        const nav = document.getElementById('nav-admin');
-        if (nav) nav.classList.remove('hidden');
+    document.addEventListener('click', (e) => {
+      const b = e.target.closest && e.target.closest('#ledger-filter button');
+      if (b) {
+        ledgerAsset = b.dataset.a;
+        document.querySelectorAll('#ledger-filter button').forEach((x) => x.classList.toggle('active', x === b));
+        loadLedger();
+        return;
       }
-    } catch {}
-    refresh();
-    loadLedger();
-    setInterval(refresh, 5000);
-    setInterval(loadLedger, 15000);
+      if (e.target.closest && e.target.closest('#uid-chip')) {
+        const id = $('uid-value').textContent;
+        if (navigator.clipboard) navigator.clipboard.writeText(id).catch(() => {});
+        toast('Telegram ID copied: ' + id);
+      }
+    });
+    window.App.register('wallet', {
+      el: $('wallet-view'),
+      enter() { refresh(); loadLedger(); timers = [setInterval(refresh, 5000), setInterval(loadLedger, 15000)]; },
+      leave() { timers.forEach(clearInterval); timers = []; },
+    });
   });
 })();
