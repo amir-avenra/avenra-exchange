@@ -1,32 +1,32 @@
-/* AVENRA "Demonic" theme — loaded last, overrides style.css / polish.css.
-   Idea: ONE unified palette on every tab — near-black with a blood-red
-   ember aurora rising from below. Green/red stay reserved for market
-   meaning (up/down, buy/sell); everything else breathes in blood
-   crimson. The green hexagon logo stays as the single contrasting accent. */
+/* AVENRA emerald theme — loaded last, overrides style.css / polish.css.
+   Idea: ONE unified palette on every tab — the AVENRA brand green.
+   Near-black with an emerald/teal aurora rising from below; the green
+   hexagon logo is now part of the palette, not a contrast accent.
+   Green/red stay reserved for market meaning (up/down, buy/sell). */
 
-@property --a1 { syntax: '<color>'; inherits: true; initial-value: #ff2e3e; }
-@property --a2 { syntax: '<color>'; inherits: true; initial-value: #8b0f1e; }
+@property --a1 { syntax: '<color>'; inherits: true; initial-value: #19e39a; }
+@property --a2 { syntax: '<color>'; inherits: true; initial-value: #0d9488; }
 
 :root {
-  --bg: #050507;
-  --panel: #0e0a0c;
-  --panel-2: #161011;
+  --bg: #040807;
+  --panel: #0a100e;
+  --panel-2: #0f1713;
   --border: rgba(255,255,255,.09);
   --border-soft: rgba(255,255,255,.07);
   --text: #eef0fb;
-  --muted: #9b8f94;
+  --muted: #8fa39a;
   --green: #34e5a0;
   --red: #ff5c7a;
   --up: #34e5a0;
   --down: #ff5c7a;
-  --accent: #ff2e3e;
+  --accent: #19e39a;
   --yellow: #ffb340;
   --blue: #3d8bff;
   --violet: #8b6bff;
   --cyan: #22d3ee;
-  --magenta: #a31226;
+  --magenta: #22d3ee;
   --radius: 16px;
-  --a1: #ff2e3e; --a2: #8b0f1e;
+  --a1: #19e39a; --a2: #0d9488;
   --ease: cubic-bezier(.2,.8,.2,1);
 }
 body { transition: --a1 .9s var(--ease), --a2 .9s var(--ease); background: var(--bg); padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
@@ -39,7 +39,7 @@ a { color: var(--a1); }
 :focus-visible { outline: 2px solid var(--a1); outline-offset: 2px; }
 
 /* ---------------------------------------------------------------- aurora */
-.aurora { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background: radial-gradient(120% 80% at 50% 110%, #2a0509 0%, var(--bg) 60%); }
+.aurora { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background: radial-gradient(120% 80% at 50% 110%, #04241a 0%, var(--bg) 60%); }
 .aurora i { position: absolute; width: 62vmax; height: 62vmax; border-radius: 50%; filter: blur(60px); opacity: .32; will-change: transform; }
 .aurora .b1 { background: var(--a1); bottom: -32vmax; left: -25vmax; animation: au1 26s ease-in-out infinite alternate; }
 .aurora .b2 { background: var(--a2); top: 10vmax; right: -35vmax; animation: au2 32s ease-in-out infinite alternate; opacity: .26; }
@@ -51,7 +51,7 @@ a { color: var(--a1); }
 @keyframes au3 { to { transform: translate3d(16vmax, -12vmax, 0) scale(1.15); } }
 
 /* ---------------------------------------------------------------- chrome */
-.topbar { background: rgba(5,5,7,.6); border-bottom: 1px solid var(--border-soft); backdrop-filter: blur(18px) saturate(1.5); -webkit-backdrop-filter: blur(18px) saturate(1.5); }
+.topbar { background: rgba(4,8,7,.6); border-bottom: 1px solid var(--border-soft); backdrop-filter: blur(18px) saturate(1.5); -webkit-backdrop-filter: blur(18px) saturate(1.5); }
 .brand { background: linear-gradient(90deg, var(--a1), var(--a2)); -webkit-background-clip: text; background-clip: text; color: transparent; letter-spacing: .22em; font-weight: 800; }
 .avatar-btn { background: linear-gradient(135deg, var(--a1), var(--a2)); color: #fff; border: 0; }
 .total-balance { background: rgba(255,255,255,.05); border: 1px solid var(--border); border-radius: 999px; color: var(--text); }
@@ -68,7 +68,7 @@ a { color: var(--a1); }
 
 /* ---------------------------------------------------------------- glass */
 .panel, .glass, .home-value-card, .stat-card, .next-card, .tickerbar, .wallet-hero {
-  background: linear-gradient(180deg, rgba(255,255,255,.055), rgba(255,255,255,.015)), rgba(16,8,10,.72);
+  background: linear-gradient(180deg, rgba(255,255,255,.055), rgba(255,255,255,.015)), rgba(8,16,12,.72);
   border: 1px solid transparent;
   border-radius: var(--radius);
   box-shadow: 0 10px 30px -14px rgba(0,0,0,.7), inset 0 1px 0 rgba(255,255,255,.06);
@@ -229,8 +229,8 @@ a { color: var(--a1); }
 
 /* bottom sheet (user card) */
 .asheet { position: fixed; inset: 0; z-index: 80; display: flex; align-items: flex-end; }
-.asheet-back { position: absolute; inset: 0; background: rgba(5,2,3,.65); backdrop-filter: blur(4px); animation: fade .25s both; }
-.asheet-body { position: relative; width: 100%; max-height: 88dvh; overflow-y: auto; padding: 8px 16px calc(24px + env(safe-area-inset-bottom, 0px)); border-radius: 24px 24px 0 0; background: linear-gradient(180deg, #1c0d10, #0a0507); border-top: 1px solid color-mix(in srgb, var(--a1) 50%, transparent); animation: up .3s var(--ease) both; overscroll-behavior: contain; }
+.asheet-back { position: absolute; inset: 0; background: rgba(2,5,3,.65); backdrop-filter: blur(4px); animation: fade .25s both; }
+.asheet-body { position: relative; width: 100%; max-height: 88dvh; overflow-y: auto; padding: 8px 16px calc(24px + env(safe-area-inset-bottom, 0px)); border-radius: 24px 24px 0 0; background: linear-gradient(180deg, #0d1a14, #050a07); border-top: 1px solid color-mix(in srgb, var(--a1) 50%, transparent); animation: up .3s var(--ease) both; overscroll-behavior: contain; }
 .asheet-grab { width: 42px; height: 4px; border-radius: 4px; background: rgba(255,255,255,.2); margin: 4px auto 10px; }
 .sheet-head { display: flex; justify-content: space-between; align-items: flex-start; }
 .sheet-head h2 { margin: 0; font-size: 20px; } .sheet-head p { margin: 2px 0 0; font-size: 12.5px; }
@@ -250,7 +250,7 @@ body.sheet-open { overflow: hidden; }
 .bottom-nav { display: none !important; }
 .dock { position: fixed; left: 50%; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); z-index: 60;
   display: flex; padding: 6px; gap: 0; width: min(92vw, 440px); border-radius: 26px;
-  background: rgba(18,8,10,.72); border: 1px solid rgba(255,255,255,.1); backdrop-filter: blur(22px) saturate(1.6); -webkit-backdrop-filter: blur(22px) saturate(1.6);
+  background: rgba(8,18,13,.72); border: 1px solid rgba(255,255,255,.1); backdrop-filter: blur(22px) saturate(1.6); -webkit-backdrop-filter: blur(22px) saturate(1.6);
   box-shadow: 0 18px 40px -12px rgba(0,0,0,.8), 0 0 0 1px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.08); }
 .dock-lens { position: absolute; top: 6px; bottom: 6px; left: 0; border-radius: 20px; pointer-events: none;
   background: linear-gradient(135deg, color-mix(in srgb, var(--a1) 55%, transparent), color-mix(in srgb, var(--a2) 55%, transparent));
@@ -278,9 +278,9 @@ body.sheet-open { overflow: hidden; }
 .dw-row button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 13px 10px; border-radius: 14px; font-weight: 800; font-size: 14px; border: 1px solid var(--border); cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .dw-row button:active { transform: scale(.97); }
 .dw-row button svg { width: 18px; height: 18px; }
-.dw-deposit { background: linear-gradient(120deg, var(--a1), var(--a2)); color: #fff; border-color: transparent; box-shadow: 0 8px 24px -10px rgba(255,46,62,.7); }
+.dw-deposit { background: linear-gradient(120deg, var(--a1), var(--a2)); color: #032b1d; border-color: transparent; box-shadow: 0 8px 24px -10px rgba(25,227,154,.45); }
 .dw-withdraw { background: rgba(255,255,255,.05); color: var(--text); }
-.sheet .btns button.accent { background: linear-gradient(120deg, var(--a1), var(--a2)); color: #fff; border: 0; }
+.sheet .btns button.accent { background: linear-gradient(120deg, var(--a1), var(--a2)); color: #032b1d; border: 0; }
 
 /* wallet table must fit a 360px screen without sideways scroll */
 #wallet-view .panel { overflow-x: hidden; }
