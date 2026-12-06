@@ -14,7 +14,7 @@ const { verifyInitData, isAdminId } = require('./telegram');
 const tradeEvents = require('./events');
 const { createLimiter } = require('./ratelimit');
 
-const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'TON', 'NOT', 'DOGE', 'TRX', 'ADA', 'LINK', 'AVAX', 'XLM', 'SUI', 'LTC', 'DOT', 'XAU', 'XAG', 'WTI'];
+const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'GRAM', 'NOT', 'DOGE', 'TRX', 'ADA', 'LINK', 'AVAX', 'XLM', 'SUI', 'LTC', 'DOT', 'XAU', 'XAG', 'WTI'];
 
 // Sanity limits for user input.
 const MAX_AMOUNT = D('1e12');             // no single order/amount may exceed this
@@ -22,7 +22,7 @@ const QTY_DP = 8;                         // quantities are stored with 8 decima
 const MIN_BUY_NOTIONAL = D(1);            // 1 USDT minimum for buys / opens
 const MAX_OPEN_POSITIONS = 50;            // per user
 const MAX_OPEN_ORDERS = 100;              // per user
-const ADMIN_CREDIT_MAX = { USDT: D('1000000'), BTC: D('100'), ETH: D('1000'), BNB: D('5000'), SOL: D('50000'), XRP: D('1000000'), TON: D('100000'), NOT: D('100000000'), DOGE: D('1000000'), TRX: D('1000000'), ADA: D('1000000'), LINK: D('100000'), AVAX: D('100000'), XLM: D('10000000'), SUI: D('1000000'), LTC: D('100000'), DOT: D('100000'), XAU: D('1000'), XAG: D('100000'), WTI: D('100000') };
+const ADMIN_CREDIT_MAX = { USDT: D('1000000'), BTC: D('100'), ETH: D('1000'), BNB: D('5000'), SOL: D('50000'), XRP: D('1000000'), GRAM: D('100000'), NOT: D('100000000'), DOGE: D('1000000'), TRX: D('1000000'), ADA: D('1000000'), LINK: D('100000'), AVAX: D('100000'), XLM: D('10000000'), SUI: D('1000000'), LTC: D('100000'), DOT: D('100000'), XAU: D('1000'), XAG: D('100000'), WTI: D('100000') };
 const KLINE_INTERVALS = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1M'];
 
 function createRouter(store, prices) {
