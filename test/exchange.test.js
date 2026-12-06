@@ -350,6 +350,39 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     yahoo._clearCache();
   });
 
+  // The VPS IP is blocked by Yahoo (both query hosts 403): the same chart
+  // request must fall back to the proxy, which returns the identical JSON.
+  await t('yahoo: fetchChart falls back to the proxy when Yahoo direct 403s', async () => {
+    yahoo._clearCache();
+    const chart = yahooChart({ candles: [[1780000000, 3700, 3705, 3698, 3702, 100]] });
+    const seen = [];
+    const fetchMock = async (url) => {
+      seen.push(url);
+      if (String(url).startsWith('https://api.allorigins.win/')) return { ok: true, json: async () => chart };
+      return { ok: false, status: 403, json: async () => ({}) };
+    };
+    const result = await yahoo.fetchChart('GC=F', '5d', '15m', fetchMock);
+    assert.ok(result && result.meta && Number(result.meta.regularMarketPrice) === 3783.3, 'proxy chart returned');
+    assert.ok(seen.some((u) => String(u).includes('allorigins')), 'proxy was tried, got: ' + seen.join(' | '));
+    assert.ok(seen.some((u) => String(u).includes('query1')), 'direct query1 was tried first');
+    yahoo._clearCache();
+  });
+
+  // Yahoo (direct + proxy) entirely down: gold/silver still get a PRICE
+  // from the metals API; oil has no such API and stays null.
+  await t('yahoo: getQuote falls back to gold-api for XAU, null for WTI', async () => {
+    yahoo._clearCache();
+    const fetchMock = async (url) => {
+      if (String(url).includes('gold-api.com')) return { ok: true, json: async () => ({ price: 3792.58, symbol: 'XAU' }) };
+      return { ok: false, status: 403, json: async () => ({}) };
+    };
+    const q = await yahoo.getQuote('XAUUSDT', fetchMock);
+    assert.ok(q && q.lastPrice === '3792.58', 'gold-api price used, got ' + JSON.stringify(q));
+    const w = await yahoo.getQuote('WTIUSDT', fetchMock);
+    assert.strictEqual(w, null, 'no price fallback for oil');
+    yahoo._clearCache();
+  });
+
   await t('yahoo: synthetic book + trades are Binance-shaped', async () => {
     const book = yahoo.syntheticBook(3783.3, 20);
     assert.strictEqual(book.bids.length, 20);
