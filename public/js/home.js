@@ -33,12 +33,9 @@
     const usdt = Number((account.balances || {}).USDT || 0);
     const open = positions.open || [];
     const unprotected = open.filter((p) => !p.tp_price && !p.sl_price);
-    const tgId = account.tg_user ? String(account.tg_user.id) : '';
     let html = '';
     if (account.frozen) {
       html = `<b>Trading is paused on your account</b><p>You can still close positions and cancel orders. Contact support to trade again.</p>`;
-    } else if (total < 1 && !open.length) {
-      html = `<b>Your wallet is empty</b><p>Balances are credited by the admin. Send them your Telegram ID${tgId ? ' <code>' + esc(tgId) + '</code>' : ''}.</p>${tgId ? '<button class="next-btn" data-copy-id="' + esc(tgId) + '">Copy my ID</button>' : ''}`;
     } else if (unprotected.length) {
       html = `<b>${unprotected.length === 1 ? 'One position has' : unprotected.length + ' positions have'} no stop-loss</b><p>A stop-loss closes the trade for you before a loss gets bigger.</p><button class="next-btn" data-go-route="futures">Review positions</button>`;
     } else if (usdt >= 1 && !(positions.closed || []).length && !open.length) {
@@ -153,18 +150,83 @@
     }
   }
 
+  // ---------------------------------------------------------------- deposit / withdraw (demo)
+  // Simulated only: no real funds move, no server calls, no balance
+  // changes. Deposit shows a placeholder address (never send real funds
+  // to it); Withdraw validates like a real form and then says so.
+  const DEMO_DEPOSIT_ADDRESS = 'TAVENRADemoDepositxxxxxxxxxxxxxxxx';
+  const DEMO_WITHDRAW_FEE = 1; // USDT
+  function openSheet(inner) {
+    const back = document.createElement('div');
+    back.className = 'sheet-back';
+    back.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">${inner}</div>`;
+    const done = () => { back.remove(); document.removeEventListener('keydown', onKey); };
+    const onKey = (e) => { if (e.key === 'Escape') done(); };
+    back.addEventListener('click', (e) => { if (e.target === back) done(); });
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(back);
+    return { back, done };
+  }
+  function depositSheet() {
+    const { back, done } = openSheet(`
+      <h4>Deposit USDT</h4>
+      <p>Demo deposit — this is a simulated exchange. The address below is a placeholder; do not send real funds. In this demo your balance is credited by the admin.</p>
+      <div class="rows"><div><span>Network</span><b>TRON (TRC20)</b></div><div><span>Address</span><b style="overflow-wrap:anywhere">${DEMO_DEPOSIT_ADDRESS}</b></div><div><span>Min. deposit</span><b>10 USDT</b></div></div>
+      <div class="btns"><button data-x="0">Close</button><button data-x="1" class="accent">Copy address</button></div>`);
+    back.addEventListener('click', (e) => {
+      const b = e.target.closest && e.target.closest('button[data-x]');
+      if (!b) return;
+      if (b.dataset.x === '1' && navigator.clipboard) {
+        navigator.clipboard.writeText(DEMO_DEPOSIT_ADDRESS).then(() => toast('Deposit address copied')).catch(() => {});
+      }
+      done();
+    });
+  }
+  function withdrawSheet() {
+    const acc = window.App.Session.account || {};
+    const usdt = Number((acc.balances || {}).USDT || 0);
+    const { back, done } = openSheet(`
+      <h4>Withdraw USDT</h4>
+      <p>Demo withdrawal — simulated only. Your balance won't change.</p>
+      <div class="field"><label>Address (TRON · TRC20)</label><input id="wd-addr" type="text" placeholder="T..." autocomplete="off"></div>
+      <div class="field"><label>Amount (USDT)</label><input id="wd-amt" type="number" step="any" min="0" inputmode="decimal" placeholder="0.00"></div>
+      <div class="rows"><div><span>Available</span><b>${esc(fmtUsd(usdt))}</b></div><div><span>Network fee</span><b>${esc(fmtUsd(DEMO_WITHDRAW_FEE))}</b></div><div><span>You receive</span><b id="wd-recv">—</b></div></div>
+      <p class="sheet-err" id="wd-err" role="alert"></p>
+      <div class="btns"><button data-x="0">Cancel</button><button data-x="1" class="accent">Withdraw</button></div>`);
+    const amtEl = back.querySelector('#wd-amt');
+    const recvEl = back.querySelector('#wd-recv');
+    const errEl = back.querySelector('#wd-err');
+    amtEl.addEventListener('input', () => {
+      const v = Number(amtEl.value || 0);
+      recvEl.textContent = v > 0 ? fmtUsd(Math.max(0, v - DEMO_WITHDRAW_FEE)) : '—';
+    });
+    back.addEventListener('click', (e) => {
+      const b = e.target.closest && e.target.closest('button[data-x]');
+      if (!b) return;
+      if (b.dataset.x === '0') return done();
+      const addr = back.querySelector('#wd-addr').value.trim();
+      const amt = Number(amtEl.value || 0);
+      if (!addr) { errEl.textContent = 'Enter a TRON address.'; return; }
+      if (!amt || amt <= 0) { errEl.textContent = 'Enter an amount.'; return; }
+      if (amt <= DEMO_WITHDRAW_FEE) { errEl.textContent = 'Amount must exceed the 1 USDT fee.'; return; }
+      if (amt > usdt) { errEl.textContent = 'Insufficient balance.'; return; }
+      done();
+      toast('Demo withdrawal — no funds moved');
+    });
+    back.querySelector('#wd-addr').focus();
+  }
+
   let homeTimer = null;
   function init() {
     // Quick actions and the "next step" card are plain links to routes.
     document.addEventListener('click', (e) => {
-      const copy = e.target.closest && e.target.closest('[data-copy-id]');
-      if (copy) {
-        if (navigator.clipboard) navigator.clipboard.writeText(copy.dataset.copyId).then(() => toast('Telegram ID copied')).catch(() => {});
-        return;
-      }
       const go = e.target.closest && e.target.closest('[data-go-route]');
       if (go) { e.preventDefault(); window.App.go(go.dataset.goRoute); }
     });
+    const dep = el('home-deposit');
+    if (dep) dep.addEventListener('click', depositSheet);
+    const wd = el('home-withdraw');
+    if (wd) wd.addEventListener('click', withdrawSheet);
     const avatar = el('profile-avatar');
     if (avatar) avatar.addEventListener('click', () => window.App.go('profile'));
     const tgid = el('profile-tgid');
