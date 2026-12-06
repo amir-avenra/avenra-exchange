@@ -179,6 +179,18 @@
       updatePositionBadge(); // entry line moved on screen: re-pin the badge
     });
 
+    // KCEX-style: hovering any candle shows THAT candle's OHLC in the
+    // legend (open/high/low/close + change + volume); moving the
+    // crosshair off the candles restores the last candle's values.
+    chart.subscribeCrosshairMove((param) => {
+      if (!param || !param.seriesData) { updateOhlc(); return; }
+      let hovered = null;
+      try { hovered = param.seriesData.get(candleSeries); } catch { hovered = null; }
+      if (!hovered || !isFinite(Number(hovered.open))) { updateOhlc(); return; }
+      const full = state.klines.find((c) => c.time === hovered.time);
+      updateOhlc(full || { time: hovered.time, open: hovered.open, high: hovered.high, low: hovered.low, close: hovered.close, volume: 0 });
+    });
+
     new ResizeObserver(() => {
       chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
       if (!macdEl.classList.contains('hidden')) {
@@ -286,10 +298,12 @@
 
   // OHLC legend under the indicator chips. Flex-wrap with nowrap items:
   // it wraps onto extra lines on narrow screens instead of overlapping.
-  function updateOhlc() {
+  // With a candle given (crosshair hover) it shows THAT candle's OHLC;
+  // without one it shows the last candle.
+  function updateOhlc(candle) {
     const el = document.getElementById('ohlc');
     if (!el || !state.klines.length) return;
-    const last = state.klines[state.klines.length - 1];
+    const last = candle || state.klines[state.klines.length - 1];
     const closes = state.klines.map((k) => k.close);
     const maVal = (period) => {
       const v = sma(closes, period);
@@ -372,7 +386,7 @@
   // line, a floating badge with live PnL + distance to entry pinned to the
   // entry line, and B/S markers on the candles where own trades filled.
   const INTERVAL_SECONDS = { '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400 };
-  let posEntryLine = null, posLiqLine = null, posKey = null;
+  let posEntryLine = null, posLiqLine = null, posTpLine = null, posSlLine = null, posKey = null;
   let lastMarkerKey = '';
 
   function currentPosition() {
@@ -383,6 +397,8 @@
     if (!candleSeries) return;
     if (posEntryLine) { try { candleSeries.removePriceLine(posEntryLine); } catch { /* ignore */ } posEntryLine = null; }
     if (posLiqLine) { try { candleSeries.removePriceLine(posLiqLine); } catch { /* ignore */ } posLiqLine = null; }
+    if (posTpLine) { try { candleSeries.removePriceLine(posTpLine); } catch { /* ignore */ } posTpLine = null; }
+    if (posSlLine) { try { candleSeries.removePriceLine(posSlLine); } catch { /* ignore */ } posSlLine = null; }
     posKey = null;
   }
 
@@ -395,7 +411,7 @@
       if (el) el.classList.add('hidden');
       return;
     }
-    const key = `${pos.id}:${pos.symbol}:${pos.entry_price}:${pos.liquidation_price}`;
+    const key = `${pos.id}:${pos.symbol}:${pos.entry_price}:${pos.liquidation_price}:${pos.tp_price || ''}:${pos.sl_price || ''}`;
     if (key !== posKey) {
       clearPositionLines();
       const sideColor = pos.side === 'long' ? '#0ecb81' : '#f6465d';
@@ -417,6 +433,31 @@
         title: 'Liq',
         crosshairMarkerVisible: false,
       });
+      // Take-profit / stop-loss lines (KCEX-style): drawn the moment TP/SL
+      // is set on the position, and refreshed whenever it changes — the
+      // key above includes both prices, so an edit re-creates the lines.
+      if (pos.tp_price != null && isFinite(Number(pos.tp_price))) {
+        posTpLine = candleSeries.createPriceLine({
+          price: Number(pos.tp_price),
+          color: '#0ecb81',
+          lineWidth: 1,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: 'TP',
+          crosshairMarkerVisible: false,
+        });
+      }
+      if (pos.sl_price != null && isFinite(Number(pos.sl_price))) {
+        posSlLine = candleSeries.createPriceLine({
+          price: Number(pos.sl_price),
+          color: '#f6465d',
+          lineWidth: 1,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: 'SL',
+          crosshairMarkerVisible: false,
+        });
+      }
       posKey = key;
     }
     updatePositionBadge();
