@@ -123,7 +123,7 @@ async function checkLiquidations(store, prices) {
           uid: pos.uid, symbol: pos.symbol, side: pos.side,
           leverage: pos.leverage, qty: pos.qty,
           entry_price: pos.entry_price, liquidation_price: pos.liquidation_price,
-          margin: pos.margin, realized_pnl: s.realized.toString(),
+          margin: pos.margin, realized_pnl: s.realized.toString(), fee: s.fee.toString(),
         });
         console.log(`[engine] LIQUIDATED position #${pos.id} ${pos.symbol} ${pos.side} @ ${pos.liquidation_price}`);
       } else {
@@ -131,7 +131,7 @@ async function checkLiquidations(store, prices) {
           uid: pos.uid, symbol: pos.symbol, side: pos.side,
           leverage: pos.leverage, qty: pos.qty, reason: trig,
           entry_price: pos.entry_price, close_price: D(price).toString(),
-          realized_pnl: s.realized.toString(),
+          realized_pnl: s.realized.toString(), fee: s.fee.toString(), margin: pos.margin,
         });
         console.log(`[engine] ${trig.toUpperCase()} closed position #${pos.id} ${pos.symbol} ${pos.side} @ ${price}`);
       }
