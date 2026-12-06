@@ -10,7 +10,16 @@ const UA = { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 C
 
 function isCommodity(symbol) { return !!MAP[symbol]; }
 
-// Binance interval -> Yahoo interval (nearest; Yahoo has no 3m/2h/4h/...).
+// Fallback routes when Yahoo blocks this server's IP (datacenter IPs are
+// often blocked outright: both query1 and query2 return 403 from the VPS,
+// so the cache fix alone cannot help). The same Yahoo chart request is
+// retried through a public proxy — the proxy's IP is not the server's, so
+// the block does not apply — and it returns the identical Yahoo JSON, so
+// price AND klines both work through it. Gold/silver also have a
+// dedicated metals API as a last-resort PRICE source (no candles — it
+// only fixes the price, not the chart).
+const PROXY_PREFIX = 'https://api.allorigins.win/raw?url=';
+const GOLD_API = { XAUUSDT: 'XAU', XAGUSDT: 'XAG' };
 const YAHOO_INTERVAL = {
   '1m': '1m', '3m': '2m', '5m': '5m', '15m': '15m', '30m': '30m',
   '1h': '60m', '2h': '60m', '4h': '60m', '6h': '60m', '8h': '60m', '12h': '60m',
@@ -54,18 +63,21 @@ function _clearCache() { quoteCache.clear(); klinesCache.clear(); }
 
 async function fetchChart(yahooSymbol, range, interval, fetchImpl = fetch) {
   let lastDetail = 'no response';
-  for (const host of YAHOO_HOSTS) {
+  const path = `/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=${range}&interval=${interval}`;
+  const urls = YAHOO_HOSTS.map((h) => h + path);
+  urls.push(PROXY_PREFIX + encodeURIComponent(YAHOO_HOSTS[0] + path));
+  for (const url of urls) {
+    const via = url.startsWith(PROXY_PREFIX) ? 'proxy' : url.split('/')[2];
     try {
-      const url = `${host}/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=${range}&interval=${interval}`;
       const res = await fetchImpl(url, { headers: UA, signal: AbortSignal.timeout(8000) });
-      if (!res.ok) { lastDetail = `HTTP ${res.status} from ${host}`; continue; }
+      if (!res.ok) { lastDetail = `HTTP ${res.status} via ${via}`; continue; }
       const data = await res.json();
       const result = data && data.chart && data.chart.result && data.chart.result[0];
       // The meta alone is enough for a quote (when the market is closed
       // there may be no candles in the range, hence no timestamp).
       if (result && result.meta) return result;
-      lastDetail = 'empty chart result';
-    } catch (err) { lastDetail = err && err.message ? err.message : String(err); }
+      lastDetail = 'empty chart result via ' + via;
+    } catch (err) { lastDetail = (err && err.message ? err.message : String(err)) + ' via ' + via; }
   }
   logFailure(yahooSymbol, lastDetail);
   return null;
@@ -162,12 +174,36 @@ async function getQuote(symbol, fetchImpl = fetch) {
   const hit = quoteCache.get(symbol);
   if (hit && hit.data !== undefined && now - hit.ts < QUOTE_TTL_MS) return hit.data;
   if (hit && hit.pending) return hit.pending;
+  const prevData = hit && hit.data ? hit.data : null; // for the metals-API fallback below
   const pending = (async () => {
     // 5d/15m has candles even when the market is closed (the 1d/1m range can
     // come back with no candles at all); the meta carries the live price.
     const result = await fetchChart(yahooSymbol, '5d', '15m', fetchImpl);
-    if (!result) return null;
-    return toQuote(result, symbol);
+    if (result) return toQuote(result, symbol);
+    // Yahoo unreachable (direct + proxy): gold/silver fall back to a
+    // dedicated metals API for the PRICE only (no candles, so the chart
+    // stays empty but the price + ticker show). Oil has no such API.
+    const code = GOLD_API[symbol];
+    if (code) {
+      try {
+        const res = await fetchImpl(`https://api.gold-api.com/price/${code}`, { signal: AbortSignal.timeout(8000) });
+        if (res.ok) {
+          const json = await res.json();
+          const price = Number(json && json.price);
+          if (Number.isFinite(price) && price > 0) {
+            return {
+              symbol,
+              lastPrice: String(price),
+              priceChangePercent: prevData ? prevData.priceChangePercent : '0',
+              highPrice: prevData ? prevData.highPrice : String(price),
+              lowPrice: prevData ? prevData.lowPrice : String(price),
+              quoteVolume: prevData ? prevData.quoteVolume : '0',
+            };
+          }
+        }
+      } catch { /* fall through to null */ }
+    }
+    return null;
   })();
   quoteCache.set(symbol, { pending });
   try {
