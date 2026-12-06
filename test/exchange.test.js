@@ -342,14 +342,14 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     const q1 = await yahoo.getQuote('XAUUSDT', counting);
     const q2 = await yahoo.getQuote('XAUUSDT', counting);
     assert.strictEqual(q1, q2, 'second quote comes from cache');
-    // One fetchChart races 3 routes (query1 + query2 + proxy), so one
-    // upstream fetchChart = 3 fetch calls; the cache still means only one
-    // fetchChart per TTL window.
-    assert.strictEqual(calls, 3, 'one fetchChart (3 raced routes) for two quotes, got ' + calls);
+    // One getQuote races the metals API (1 call) + fetchChart (3 routes),
+    // so one upstream getQuote = 4 fetch calls; the cache still means only
+    // one getQuote per TTL window.
+    assert.strictEqual(calls, 4, 'one getQuote (metals + 3 raced routes) for two quotes, got ' + calls);
     const k1 = await yahoo.getKlines('XAUUSDT', '15m', 5, counting);
     const k2 = await yahoo.getKlines('XAUUSDT', '15m', 5, counting);
     assert.strictEqual(k1, k2, 'second klines comes from cache');
-    assert.strictEqual(calls, 6, 'one fetchChart (3 raced routes) for two klines calls, got ' + calls);
+    assert.strictEqual(calls, 7, 'one getKlines (3 raced routes) for two klines calls, got ' + calls);
     yahoo._clearCache();
   });
 
@@ -410,6 +410,38 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     assert.ok(q && q.lastPrice === '3792.58', 'gold-api price used, got ' + JSON.stringify(q));
     const w = await yahoo.getQuote('WTIUSDT', fetchMock);
     assert.strictEqual(w, null, 'no price fallback for oil');
+    yahoo._clearCache();
+  });
+
+  // Gold/silver price races the fast metals API against Yahoo: when Yahoo
+  // is slow (proxy ~3s) the metals price wins without waiting for it.
+  await t('yahoo: getQuote races gold-api vs Yahoo — fast metals price wins', async () => {
+    yahoo._clearCache();
+    const chart = yahooChart({ candles: [[1780000000, 3700, 3705, 3698, 3702, 100]] });
+    const fetchMock = async (url) => {
+      if (String(url).includes('gold-api.com')) return { ok: true, json: async () => ({ price: 3792.58, symbol: 'XAU' }) };
+      await new Promise((r) => setTimeout(r, 300)); // slow Yahoo/proxy
+      return { ok: true, json: async () => chart };
+    };
+    const start = Date.now();
+    const q = await yahoo.getQuote('XAUUSDT', fetchMock);
+    const took = Date.now() - start;
+    assert.ok(q && q.lastPrice === '3792.58', 'metals price used, got ' + JSON.stringify(q));
+    assert.ok(took < 200, 'fast metals price won without waiting for slow Yahoo, took ' + took + 'ms');
+    yahoo._clearCache();
+  });
+
+  // When the metals API is down, Yahoo (full ticker) is used instead.
+  await t('yahoo: getQuote uses Yahoo full ticker when gold-api is down', async () => {
+    yahoo._clearCache();
+    const chart = yahooChart({ candles: [[1780000000, 3700, 3705, 3698, 3702, 100]] });
+    const fetchMock = async (url) => {
+      if (String(url).includes('gold-api.com')) return { ok: false, status: 500, json: async () => ({}) };
+      return { ok: true, json: async () => chart };
+    };
+    const q = await yahoo.getQuote('XAUUSDT', fetchMock);
+    assert.ok(q && q.lastPrice === '3783.3', 'yahoo price used, got ' + JSON.stringify(q));
+    assert.ok(q && q.priceChangePercent !== '0', 'yahoo 24h change present, got ' + q.priceChangePercent);
     yahoo._clearCache();
   });
 
