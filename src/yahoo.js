@@ -48,8 +48,8 @@ function rangeFor(yahooInterval) {
 // ~15/min while the prices stay fresh enough for the engine (its staleness
 // limit is 30s). Concurrent callers for the same quote/klines share one
 // in-flight fetch instead of each firing their own.
-const QUOTE_TTL_MS = 20000;
-const KLINES_TTL_MS = 10000;
+const QUOTE_TTL_MS = 30000;
+const KLINES_TTL_MS = 20000;
 const quoteCache = new Map(); // symbol -> { ts, data } | { pending }
 const klinesCache = new Map(); // symbol|interval|limit -> { ts, data } | { pending }
 const lastLogTs = {}; // symbol -> ms (failure logging, throttled)
@@ -62,25 +62,34 @@ function logFailure(symbol, detail) {
 function _clearCache() { quoteCache.clear(); klinesCache.clear(); }
 
 async function fetchChart(yahooSymbol, range, interval, fetchImpl = fetch) {
-  let lastDetail = 'no response';
   const path = `/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=${range}&interval=${interval}`;
   const urls = YAHOO_HOSTS.map((h) => h + path);
   urls.push(PROXY_PREFIX + encodeURIComponent(YAHOO_HOSTS[0] + path));
-  for (const url of urls) {
+  // Race all routes in parallel and take the first success. Yahoo is SLOW
+  // from this server (a direct curl works but takes seconds; the old
+  // sequential retry waited up to 8s per route — 24s — before giving up,
+  // so prices/charts arrived late and mostly 502'd on the 8s timeout).
+  // Racing means the fastest route wins in a few seconds; a slow or
+  // rate-limited route no longer blocks the others.
+  const attempts = urls.map(async (url) => {
     const via = url.startsWith(PROXY_PREFIX) ? 'proxy' : url.split('/')[2];
-    try {
-      const res = await fetchImpl(url, { headers: UA, signal: AbortSignal.timeout(8000) });
-      if (!res.ok) { lastDetail = `HTTP ${res.status} via ${via}`; continue; }
-      const data = await res.json();
-      const result = data && data.chart && data.chart.result && data.chart.result[0];
-      // The meta alone is enough for a quote (when the market is closed
-      // there may be no candles in the range, hence no timestamp).
-      if (result && result.meta) return result;
-      lastDetail = 'empty chart result via ' + via;
-    } catch (err) { lastDetail = (err && err.message ? err.message : String(err)) + ' via ' + via; }
+    const res = await fetchImpl(url, { headers: UA, signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status} via ${via}`);
+    const data = await res.json();
+    const result = data && data.chart && data.chart.result && data.chart.result[0];
+    // The meta alone is enough for a quote (when the market is closed
+    // there may be no candles in the range, hence no timestamp).
+    if (result && result.meta) return result;
+    throw new Error('empty chart result via ' + via);
+  });
+  try {
+    return await Promise.any(attempts);
+  } catch (agg) {
+    const details = (agg && agg.errors ? agg.errors : [agg])
+      .map((e) => (e && e.message ? e.message : String(e))).join(' | ');
+    logFailure(yahooSymbol, details);
+    return null;
   }
-  logFailure(yahooSymbol, lastDetail);
-  return null;
 }
 
 // Convert a Yahoo chart result to Binance kline arrays:
