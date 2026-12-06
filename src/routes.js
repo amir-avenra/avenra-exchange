@@ -8,12 +8,13 @@
 const express = require('express');
 const { D, SPOT_FEE_RATE, FUTURES_TAKER_FEE_RATE, liquidationPrice, unrealizedPnl, roe } = require('./money');
 const { SYMBOLS, HOSTS } = require('./prices');
+const yahoo = require('./yahoo');
 const engine = require('./engine');
 const { verifyInitData, isAdminId } = require('./telegram');
 const tradeEvents = require('./events');
 const { createLimiter } = require('./ratelimit');
 
-const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP'];
+const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'TON', 'NOT', 'DOGE', 'TRX', 'ADA', 'LINK', 'AVAX', 'XLM', 'SUI', 'LTC', 'DOT', 'XAU', 'XAG', 'WTI'];
 
 // Sanity limits for user input.
 const MAX_AMOUNT = D('1e12');             // no single order/amount may exceed this
@@ -21,7 +22,7 @@ const QTY_DP = 8;                         // quantities are stored with 8 decima
 const MIN_BUY_NOTIONAL = D(1);            // 1 USDT minimum for buys / opens
 const MAX_OPEN_POSITIONS = 50;            // per user
 const MAX_OPEN_ORDERS = 100;              // per user
-const ADMIN_CREDIT_MAX = { USDT: D('1000000'), BTC: D('100'), ETH: D('1000'), BNB: D('5000'), SOL: D('50000'), XRP: D('1000000') };
+const ADMIN_CREDIT_MAX = { USDT: D('1000000'), BTC: D('100'), ETH: D('1000'), BNB: D('5000'), SOL: D('50000'), XRP: D('1000000'), TON: D('100000'), NOT: D('100000000'), DOGE: D('1000000'), TRX: D('1000000'), ADA: D('1000000'), LINK: D('100000'), AVAX: D('100000'), XLM: D('10000000'), SUI: D('1000000'), LTC: D('100000'), DOT: D('100000'), XAU: D('1000'), XAG: D('100000'), WTI: D('100000') };
 const KLINE_INTERVALS = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1M'];
 
 function createRouter(store, prices) {
@@ -280,6 +281,13 @@ function createRouter(store, prices) {
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
     if (!KLINE_INTERVALS.includes(interval)) return res.status(400).json({ error: 'invalid interval' });
     const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 200, 1), 1000);
+    if (yahoo.isCommodity(symbol)) {
+      // Commodities have no Binance klines: Yahoo OHLC, converted to the
+      // Binance kline shape the client already reads.
+      const kl = await yahoo.getKlines(symbol, interval, limit);
+      if (!kl) return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
+      return res.json(kl);
+    }
     const params = new URLSearchParams({ symbol, interval, limit: String(limit) });
     await proxyBinance(res, '/api/v3/klines', params, 2000);
   }));
@@ -292,6 +300,14 @@ function createRouter(store, prices) {
     const allowed = [5, 10, 20, 50, 100, 500, 1000];
     const wanted = Number(req.query.limit) || 20;
     const limit = allowed.find((v) => v >= wanted) || 1000;
+    if (yahoo.isCommodity(symbol)) {
+      // No real book for commodities (Yahoo is a price feed, not an
+      // exchange): a deterministic ladder around the live mark.
+      const price = prices.getPrice(symbol);
+      const book = price ? yahoo.syntheticBook(price, limit) : null;
+      if (!book) return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
+      return res.json(book);
+    }
     await proxyBinance(res, '/api/v3/depth', new URLSearchParams({ symbol, limit: String(limit) }), 1000);
   }));
 
@@ -299,6 +315,12 @@ function createRouter(store, prices) {
     const { symbol } = req.query;
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
     const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 30, 1), 1000);
+    if (yahoo.isCommodity(symbol)) {
+      const price = prices.getPrice(symbol);
+      const trades = price ? yahoo.syntheticTrades(price, limit) : null;
+      if (!trades) return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
+      return res.json(trades);
+    }
     await proxyBinance(res, '/api/v3/aggTrades', new URLSearchParams({ symbol, limit: String(limit) }), 1000);
   }));
 
@@ -321,7 +343,25 @@ function createRouter(store, prices) {
     } else {
       return res.status(400).json({ error: 'symbols or symbol required' });
     }
-    await proxyBinance(res, '/api/v3/ticker/24hr', new URLSearchParams({ symbols: JSON.stringify(symbols) }), 2000);
+    // Binance covers the crypto symbols; commodities come from Yahoo.
+    // Merge both into one Binance-shaped array (the client iterates it).
+    const cryptoSyms = symbols.filter((s) => !yahoo.isCommodity(s));
+    const commSyms = symbols.filter((s) => yahoo.isCommodity(s));
+    const out = [];
+    if (cryptoSyms.length) {
+      try {
+        const rows = await fetchBinance(`/api/v3/ticker/24hr?${new URLSearchParams({ symbols: JSON.stringify(cryptoSyms) })}`, 2000);
+        if (Array.isArray(rows)) out.push(...rows);
+      } catch (err) {
+        console.error('[binance proxy]', '/api/v3/ticker/24hr', err && err.message);
+      }
+    }
+    for (const s of commSyms) {
+      const q = await yahoo.getQuote(s).catch(() => null);
+      if (q) out.push(q);
+    }
+    if (!out.length) return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
+    return res.json(out);
   }));
 
   // ---- account / balances -------------------------------------------------
