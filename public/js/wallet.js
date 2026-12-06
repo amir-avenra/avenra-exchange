@@ -57,7 +57,7 @@
   const KINDS = {
     spot_buy: 'Spot buy', spot_sell: 'Spot sell', limit_lock: 'Limit order placed', limit_fill: 'Limit order filled',
     limit_refund: 'Limit order cancelled', futures_open: 'Futures opened', futures_close: 'Futures closed',
-    liquidation: 'Liquidation', admin_credit: 'Deposit (admin)', adjust: 'Adjustment', opening: 'Opening balance',
+    liquidation: 'Liquidation', admin_credit: 'Deposit', adjust: 'Adjustment', opening: 'Opening balance',
   };
   let ledgerAsset = '';
   async function loadLedger() {
