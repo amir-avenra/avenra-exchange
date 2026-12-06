@@ -1,91 +1,281 @@
-// Separate admin panel (Telegram mini app). Enabled only when the server
-// says the current user is an admin (is_admin in /api/account).
+// Admin view (registered with app.js as 'admin'). Visibility is decided by
+// the server through App.Session — this file never shows or hides tabs.
 //
-// Shows aligned overview stats, all users, the credit form, and the live
-// open positions — each with its own live chart (candles + entry / liq /
-// mark lines) so the admin sees exactly what each trader's position
-// looks like right now.
+// Overview: KPIs, price-feed health, move funds (credit / debit + note).
+// Users:    search + sort, and a full "user card" sheet with every action.
+// Positions: live positions with a chart each (entry / liq / mark lines).
+// Audit:    every admin action, newest first.
 //
-// Trade reports are NOT shown here: every trade a user opens or closes
-// is sent to the admin as a Telegram message the moment it happens
-// (src/bot.js notifyTrade). The old in-app live trade feed is gone.
+// Timers run ONLY while the view is visible (enter/leave lifecycle).
 (function () {
-  let posTimer = null;
-  let usersTimer = null;
-  let enabled = false;
+  const charts = new Map(); // position id -> chart record
   let pollCount = 0;
-  const charts = new Map(); // position id -> { chart, series, entryLine, liqLine, markLine, symbol, klines, tf, pos }
+  let tab = 'overview';
+  let timers = [];
+  let userQuery = '';
+  let userSort = 'newest';
+  let creditDir = 'credit';
+  let wired = false;
+  let searchDebounce = null;
 
-  function el(id) { return document.getElementById(id); }
+  const $ = (id) => document.getElementById(id);
+  const el = $;
 
-  function statCard(label, value) {
-    return `<div class="stat-card"><span class="stat-label">${label}</span><b class="stat-value">${value}</b></div>`;
+  const tgOf = (u) => (u.telegram && u.telegram.username) ? '@' + u.telegram.username
+    : (u.telegram && u.telegram.first_name) ? u.telegram.first_name : '';
+
+  function ago(iso) {
+    if (!iso) return 'never';
+    const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+    if (s < 60) return s + 's ago';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + 'm ago';
+    const h = Math.floor(m / 60);
+    if (h < 48) return h + 'h ago';
+    return Math.floor(h / 24) + 'd ago';
   }
 
+  function kpi(label, value, sub, tone) {
+    return `<div class="kpi${tone ? ' ' + tone : ''}"><span>${label}</span><b>${value}</b>${sub ? `<small>${sub}</small>` : ''}</div>`;
+  }
+
+  // ---- overview ----------------------------------------------------------
   async function loadOverview() {
     try {
       const d = await api('/api/admin/overview');
+      const n = (v) => Number(v || 0);
       el('admin-stats').innerHTML =
-        statCard('Users', d.users) +
-        statCard('Total USDT balances', fmtUsd(Number(d.total_usdt_balances))) +
-        statCard('Open positions', d.open_positions) +
-        statCard('Total trades', d.total_trades);
+        kpi('Users', fmtNum(n(d.users), 0), `+${n(d.new_users_24h)} today · +${n(d.new_users_7d)} this week`) +
+        kpi('Active 24h', fmtNum(n(d.active_users_24h), 0), 'traded in the last 24 hours') +
+        kpi('Frozen', fmtNum(n(d.frozen_users), 0), 'cannot open new trades', n(d.frozen_users) ? 'warn' : '') +
+        kpi('USDT in wallets', fmtUsd(n(d.total_usdt_balances)), 'free balances') +
+        kpi('Open positions', fmtNum(n(d.open_positions), 0), `notional ${fmtUsd(n(d.open_notional))}`) +
+        kpi('Margin locked', fmtUsd(n(d.locked_margin)), `${fmtNum(n(d.open_orders), 0)} open limit orders`) +
+        kpi('Volume 24h', fmtUsd(n(d.volume_24h)), `${fmtNum(n(d.trades_24h), 0)} trades`) +
+        kpi('Fees 24h', fmtUsd(n(d.fees_24h)), `${fmtNum(n(d.total_trades), 0)} trades all-time`) +
+        kpi('Liquidations 24h', fmtNum(n(d.liquidations_24h), 0), 'forced closes', n(d.liquidations_24h) ? 'bad' : '');
+      renderHealth(d.health || {});
     } catch (err) {
       el('admin-stats').innerHTML = `<p class="empty">${esc(err.message)}</p>`;
     }
   }
 
-  async function loadUsers() {
-    try {
-      const d = await api('/api/admin/users');
-      const body = el('admin-users-body');
-      if (!d.users.length) {
-        body.innerHTML = '<tr><td colspan="5" class="empty">No users yet.</td></tr>';
-        return;
-      }
-      body.innerHTML = d.users.map((u) => {
-        // Numeric Telegram id is the primary identifier; the name, when
-        // known, is secondary. Legacy browser accounts show their UID.
-        const idLabel = u.telegram_id ? String(u.telegram_id) : u.uid;
-        const name = (u.telegram && u.telegram.username) ? '@' + u.telegram.username
-          : (u.telegram && u.telegram.first_name) ? u.telegram.first_name : null;
-        const usdt = fmtNum(Number(u.balances.USDT || '0'), 2);
-        return `<tr><td><b>${esc(idLabel)}</b>${name ? `<br><span class="muted">${esc(name)}</span>` : ''}</td><td>${usdt}</td><td>${u.open_positions}</td><td>${u.trades}</td>` +
-          `<td><button class="mini-btn neutral" data-credit-uid="${esc(u.uid)}">Credit</button></td></tr>`;
-      }).join('');
-      body.querySelectorAll('[data-credit-uid]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          el('admin-credit-uid').value = btn.getAttribute('data-credit-uid');
-          el('admin-credit-amount').focus();
-        });
-      });
-    } catch (err) {
-      el('admin-users-body').innerHTML = `<tr><td colspan="5" class="empty">${esc(err.message)}</td></tr>`;
+  function renderHealth(h) {
+    const rows = Object.entries(h.prices || {});
+    const stale = rows.filter(([, v]) => !v.fresh).length;
+    const ok = h.db !== false && stale === 0 && rows.length > 0;
+    const chip = el('admin-health');
+    if (chip) {
+      chip.dataset.state = ok ? 'ok' : (h.db === false ? 'bad' : 'warn');
+      const b = chip.querySelector('b');
+      if (b) b.textContent = h.db === false ? 'Database down' : stale ? `${stale} feed${stale > 1 ? 's' : ''} stale` : rows.length ? 'All systems normal' : 'Waiting for prices';
+    }
+    const feed = el('admin-feed');
+    if (feed) {
+      feed.innerHTML = rows.length ? rows.map(([sym, v]) =>
+        `<div class="feed-row ${v.fresh ? 'ok' : 'stale'}"><i></i><span>${esc(sym.replace('USDT', '/USDT'))}</span><b>${v.price ? fmtPrice(sym, v.price) : '—'}</b><small>${v.age_ms == null ? '—' : (v.age_ms < 1000 ? '<1s' : Math.round(v.age_ms / 1000) + 's')}</small></div>`
+      ).join('') : '<p class="empty">No price data yet.</p>';
     }
   }
 
   async function credit() {
     let uid = el('admin-credit-uid').value.trim();
-    // A bare numeric id is a Telegram id.
     if (/^\d+$/.test(uid)) uid = 'tg:' + uid;
     const asset = el('admin-credit-asset').value;
     const amount = el('admin-credit-amount').value.trim();
+    const note = el('admin-credit-note').value.trim();
     const result = el('admin-credit-result');
-    if (!uid) return toast('Enter an account UID', 'err');
+    if (!uid) return toast('Enter a Telegram ID', 'err');
     if (!amount || Number(amount) <= 0) return toast('Enter a positive amount', 'err');
+    const verb = creditDir === 'debit' ? 'Debit' : 'Credit';
+    if (creditDir === 'debit' && !confirm(`Debit ${amount} ${asset} from ${uid}?`)) return;
+    const btn = el('admin-credit-btn');
+    btn.disabled = true;
     try {
-      const data = await api('/api/admin/credit', {
-        method: 'POST',
-        body: JSON.stringify({ uid, asset, amount }),
-      });
-      result.textContent = `Credited ${fmtNum(amount)} ${asset} to ${uid}. New ${asset} balance: ${fmtNum(data.balance)}`;
-      toast(`Credited ${fmtNum(amount)} ${asset} to ${uid}`);
+      const data = await api('/api/admin/credit', { method: 'POST', body: JSON.stringify({ uid, asset, amount, direction: creditDir, note }) });
+      result.textContent = `${verb}ed ${fmtNum(amount)} ${asset} ${creditDir === 'debit' ? 'from' : 'to'} ${uid}. New ${asset} balance: ${fmtNum(data.balance)}`;
+      toast(`${verb}ed ${fmtNum(amount)} ${asset}`);
       el('admin-credit-amount').value = '';
-      await loadUsers();
-      await loadOverview();
+      el('admin-credit-note').value = '';
+      loadOverview();
+      if (tab === 'users') loadUsers();
     } catch (err) {
       result.textContent = '';
       toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function setCreditDir(dir) {
+    creditDir = dir === 'debit' ? 'debit' : 'credit';
+    el('adm-dir').querySelectorAll('button').forEach((b) => {
+      const on = b.dataset.dir === creditDir;
+      b.classList.toggle('buy-on', on && creditDir === 'credit');
+      b.classList.toggle('sell-on', on && creditDir === 'debit');
+    });
+    const btn = el('admin-credit-btn');
+    btn.textContent = creditDir === 'debit' ? 'Debit balance' : 'Credit balance';
+    btn.classList.toggle('buy', creditDir === 'credit');
+    btn.classList.toggle('sell', creditDir === 'debit');
+  }
+
+  // ---- users -------------------------------------------------------------
+  async function loadUsers() {
+    const box = el('admin-users');
+    try {
+      const qs = new URLSearchParams({ sort: userSort, limit: '100' });
+      if (userQuery) qs.set('q', userQuery);
+      const d = await api('/api/admin/users?' + qs);
+      if (!d.users.length) {
+        box.innerHTML = `<p class="empty">${userQuery ? 'No user matches that search.' : 'No users yet.'}</p>`;
+        return;
+      }
+      box.innerHTML = `<p class="muted count">${fmtNum(d.total, 0)} user${d.total === 1 ? '' : 's'}${d.total > d.users.length ? ` · showing ${d.users.length}` : ''}</p>` +
+        d.users.map((u) => {
+          const name = tgOf(u);
+          return `<button class="urow${u.frozen ? ' is-frozen' : ''}" data-user="${esc(u.uid)}">
+            <span class="u-main"><b>${esc(String(u.telegram_id || u.uid))}</b>${name ? `<em>${esc(name)}</em>` : ''}${u.frozen ? '<i class="tag bad">frozen</i>' : ''}</span>
+            <span class="u-nums"><b>${fmtUsd(u.equity)}</b><small>${u.open_positions} open · ${u.trades} trades · ${ago(u.last_trade_at)}</small></span>
+          </button>`;
+        }).join('');
+    } catch (err) {
+      box.innerHTML = `<p class="empty">${esc(err.message)}</p>`;
+    }
+  }
+
+  // ---- user card (sheet) ---------------------------------------------------
+  let sheetUid = null;
+
+  function ensureSheet() {
+    let s = el('admin-sheet');
+    if (s) return s;
+    s = document.createElement('div');
+    s.id = 'admin-sheet';
+    s.className = 'asheet hidden';
+    s.innerHTML = '<div class="asheet-back" data-sheet-close></div><div class="asheet-body" role="dialog" aria-modal="true"><div class="asheet-grab"></div><div id="admin-sheet-content"></div></div>';
+    document.body.appendChild(s);
+    s.addEventListener('click', onSheetClick);
+    return s;
+  }
+
+  function closeSheet() {
+    const s = el('admin-sheet');
+    if (s) s.classList.add('hidden');
+    document.body.classList.remove('sheet-open');
+    sheetUid = null;
+  }
+
+  async function openUser(uid) {
+    const s = ensureSheet();
+    sheetUid = uid;
+    s.classList.remove('hidden');
+    document.body.classList.add('sheet-open');
+    const box = el('admin-sheet-content');
+    if (!box.dataset.uid || box.dataset.uid !== uid) box.innerHTML = '<p class="empty">Loading…</p>';
+    box.dataset.uid = uid;
+    try {
+      const d = await api('/api/admin/user?uid=' + encodeURIComponent(uid));
+      if (sheetUid !== uid) return; // closed or switched meanwhile
+      box.innerHTML = userCardHtml(d);
+    } catch (err) {
+      box.innerHTML = `<p class="empty">${esc(err.message)}</p><button class="mini-btn neutral" data-sheet-close>Close</button>`;
+    }
+  }
+
+  function userCardHtml(d) {
+    const name = tgOf(d);
+    const bal = Object.entries(d.balances || {}).filter(([, v]) => Number(v) > 0)
+      .map(([a, v]) => `<span class="bal"><b>${fmtNum(v, 6)}</b> ${a}</span>`).join('') || '<span class="muted">No balances</span>';
+    const pos = (d.positions || []).map((p) => {
+      const pnl = Number(p.unrealized_pnl || 0);
+      return `<div class="srow"><span><b>${esc(p.symbol.replace('USDT', '/USDT'))}</b> <i class="tag ${p.side === 'long' ? 'up' : 'down'}">${p.side} ${p.leverage}x</i><br><small>entry ${fmtPrice(p.symbol, p.entry_price)} · margin ${fmtUsd(p.margin)}</small></span>
+        <span class="srow-r"><b class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}</b><button class="mini-btn danger" data-force-close="${p.id}">Close</button></span></div>`;
+    }).join('') || '<p class="muted">None</p>';
+    const ord = (d.orders || []).map((o) =>
+      `<div class="srow"><span><b>${esc(o.symbol.replace('USDT', '/USDT'))}</b> <i class="tag ${o.side === 'buy' ? 'up' : 'down'}">${esc(o.side)} limit</i><br><small>${fmtQty(o.symbol, o.qty)} @ ${fmtPrice(o.symbol, o.price)}</small></span>
+        <span class="srow-r"><button class="mini-btn neutral" data-cancel-order="${o.id}">Cancel</button></span></div>`
+    ).join('') || '<p class="muted">None</p>';
+    const trades = (d.trades || []).slice(0, 12).map((t) => {
+      const pnl = t.realized_pnl == null ? null : Number(t.realized_pnl);
+      return `<div class="srow"><span><b>${esc(t.symbol.replace('USDT', '/USDT'))}</b> <small>${esc(t.kind || t.side || '')} · ${fmtQty(t.symbol, t.qty)} @ ${fmtPrice(t.symbol, t.price)}</small><br><small>${ago(t.created_at)}</small></span>
+        <span class="srow-r">${pnl == null ? '' : `<b class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}</b>`}</span></div>`;
+    }).join('') || '<p class="muted">None</p>';
+    const ledger = (d.ledger || []).slice(0, 12).map((l) => {
+      const amt = Number(l.amount);
+      return `<div class="srow"><span><b>${esc(String(l.kind || '').replace(/_/g, ' '))}</b> <small>${esc(l.asset)}</small><br><small>${ago(l.created_at)}</small></span>
+        <span class="srow-r"><b class="${amt >= 0 ? 'up' : 'down'}">${amt >= 0 ? '+' : ''}${fmtNum(amt, 6)}</b></span></div>`;
+    }).join('') || '<p class="muted">None</p>';
+    const frozenBlock = d.frozen
+      ? `<div class="note bad">Frozen${d.frozen_reason ? ': ' + esc(d.frozen_reason) : ''}. Can still close positions and cancel orders.</div>
+         <button class="mini-btn neutral" data-freeze="0">Unfreeze account</button>`
+      : `<div class="freeze-row"><input id="sheet-freeze-reason" type="text" maxlength="200" placeholder="Reason (optional)"><button class="mini-btn danger" data-freeze="1">Freeze</button></div>`;
+    return `
+      <div class="sheet-head">
+        <div><h2>${esc(String(d.telegram_id || d.uid))}</h2><p class="muted">${name ? esc(name) + ' · ' : ''}joined ${ago(d.created_at)}</p></div>
+        <button class="icon-x" data-sheet-close aria-label="Close">×</button>
+      </div>
+      <div class="sheet-kpis">
+        <div class="kpi"><span>Equity</span><b>${fmtUsd(d.equity)}</b></div>
+        <div class="kpi"><span>Realized (last 20)</span><b class="${Number(d.realized_pnl_recent) >= 0 ? 'up' : 'down'}">${fmtUsd(d.realized_pnl_recent)}</b></div>
+      </div>
+      <div class="bals">${bal}</div>
+      <h4>Account status</h4>${frozenBlock}
+      <h4>Move funds</h4>
+      <div class="credit-grid sheet-credit">
+        <select id="sheet-dir"><option value="credit">Credit</option><option value="debit">Debit</option></select>
+        <select id="sheet-asset">${ASSETS.map((a) => `<option>${a}</option>`).join('')}</select>
+        <input id="sheet-amount" type="number" step="any" min="0" placeholder="Amount">
+      </div>
+      <input id="sheet-note" type="text" maxlength="200" placeholder="Note (audit log)">
+      <button class="submit buy" data-sheet-credit>Apply</button>
+      <h4>Open positions (${(d.positions || []).length})</h4>${pos}
+      <h4>Open orders (${(d.orders || []).length})</h4>${ord}
+      <h4>Recent trades</h4>${trades}
+      <h4>Ledger</h4>${ledger}`;
+  }
+
+  async function onSheetClick(e) {
+    const t = e.target;
+    if (t.closest('[data-sheet-close]')) return closeSheet();
+    const uid = sheetUid;
+    const act = async (fn) => { try { await fn(); } catch (err) { toast(err.message, 'err'); } if (uid && sheetUid === uid) openUser(uid); loadOverview(); };
+    const fc = t.closest('[data-force-close]');
+    if (fc) {
+      if (!confirm('Force-close this position at the current mark price?')) return;
+      return act(async () => { await api('/api/admin/position/close', { method: 'POST', body: JSON.stringify({ positionId: Number(fc.dataset.forceClose) }) }); toast('Position closed'); });
+    }
+    const co = t.closest('[data-cancel-order]');
+    if (co) return act(async () => { await api('/api/admin/order/cancel', { method: 'POST', body: JSON.stringify({ orderId: Number(co.dataset.cancelOrder) }) }); toast('Order cancelled'); });
+    const fr = t.closest('[data-freeze]');
+    if (fr) {
+      const frozen = fr.dataset.freeze === '1';
+      const reason = frozen ? (el('sheet-freeze-reason') || {}).value || '' : '';
+      return act(async () => { await api('/api/admin/freeze', { method: 'POST', body: JSON.stringify({ uid, frozen, reason }) }); toast(frozen ? 'Account frozen' : 'Account unfrozen'); });
+    }
+    if (t.closest('[data-sheet-credit]')) {
+      const direction = el('sheet-dir').value, asset = el('sheet-asset').value;
+      const amount = el('sheet-amount').value.trim(), note = el('sheet-note').value.trim();
+      if (!amount || Number(amount) <= 0) return toast('Enter a positive amount', 'err');
+      if (direction === 'debit' && !confirm(`Debit ${amount} ${asset}?`)) return;
+      return act(async () => { await api('/api/admin/credit', { method: 'POST', body: JSON.stringify({ uid, asset, amount, direction, note }) }); toast('Balance updated'); });
+    }
+  }
+
+  // ---- audit -------------------------------------------------------------
+  const AUDIT_LABEL = { credit: 'Credited', debit: 'Debited', admin_credit: 'Moved funds', freeze: 'Froze account', unfreeze: 'Unfroze account', force_close: 'Force-closed position', cancel_order: 'Cancelled order' };
+  async function loadAudit() {
+    const box = el('admin-audit');
+    try {
+      const d = await api('/api/admin/audit?limit=100');
+      if (!d.entries.length) { box.innerHTML = '<p class="empty">No admin actions yet.</p>'; return; }
+      box.innerHTML = d.entries.map((a) => {
+        const det = a.details || a.detail || {};
+        const bits = Object.entries(det).filter(([, v]) => v != null && v !== '').map(([k, v]) => `${esc(k)} ${esc(typeof v === 'object' ? JSON.stringify(v) : String(v))}`).join(' · ');
+        return `<div class="srow"><span><b>${esc(AUDIT_LABEL[a.action] || String(a.action).replace(/_/g, ' '))}</b><br><small>${bits}</small></span><span class="srow-r"><small>${esc(String(a.actor || '').replace('tg:', ''))}<br>${ago(a.created_at)}</small></span></div>`;
+      }).join('');
+    } catch (err) {
+      box.innerHTML = `<p class="empty">${esc(err.message)}</p>`;
     }
   }
 
@@ -143,6 +333,12 @@
         <div class="pos-num"><span>ROE</span><b data-roe class="${roe >= 0 ? 'up' : 'down'}">${roe >= 0 ? '+' : ''}${roe.toFixed(2)}%</b></div>
         <div class="pos-num"><span>Liq. distance</span><b>${liqDist == null ? '—' : liqDist.toFixed(2) + '%'}</b></div>
         <div class="pos-num"><span>Open for</span><b>${p.created_at ? ageLabel(p.created_at) : '—'}</b></div>
+        <div class="pos-num"><span>Take profit</span><b>${p.take_profit ? fmtPrice(p.symbol, p.take_profit) : '—'}</b></div>
+        <div class="pos-num"><span>Stop loss</span><b>${p.stop_loss ? fmtPrice(p.symbol, p.stop_loss) : '—'}</b></div>
+      </div>
+      <div class="pos-actions">
+        <button class="mini-btn neutral" data-open-user="${esc(p.uid)}">User card</button>
+        <button class="mini-btn danger" data-force-close="${p.id}">Force close</button>
       </div>
       <div class="tf-row pos-tf-row">${tfBtns}</div>
       <div class="mini-chart" id="pos-chart-${p.id}"></div>
@@ -312,94 +508,84 @@
     }
   }
 
-  function open() {
-    loadOverview();
-    loadUsers();
-    loadPositions();
-    if (!posTimer) posTimer = setInterval(loadPositions, 5000);
-    if (!usersTimer) usersTimer = setInterval(() => { loadUsers(); loadOverview(); }, 15000);
-    // Views are owned by home.js: show the admin view through it so the
-    // other views (and their timers) are handled in one place.
-    if (window.showView) window.showView('admin');
-    else {
-      const main = document.querySelector('main');
-      if (main) main.classList.add('show-admin');
-      el('admin-view').classList.remove('hidden');
-    }
-    document.querySelectorAll('.bn-item').forEach((b) => b.classList.remove('active'));
-    const nav = el('nav-admin');
-    if (nav) nav.classList.add('active');
+
+  // ---- lifecycle ---------------------------------------------------------
+  function setTab(name) {
+    tab = name;
+    document.querySelectorAll('#admin-tabs [data-at]').forEach((b) => b.classList.toggle('on', b.dataset.at === name));
+    document.querySelectorAll('.atab').forEach((p) => p.classList.toggle('hidden', p.id !== 'at-' + name));
+    refreshTab();
+    // Charts built while hidden have zero width: re-fit on show.
+    if (name === 'positions') requestAnimationFrame(() => fitCharts());
   }
 
-  function close() {
-    if (posTimer) { clearInterval(posTimer); posTimer = null; }
-    if (usersTimer) { clearInterval(usersTimer); usersTimer = null; }
-    // Hide first: showView('trade') calls close() again while the admin
-    // view is still visible, so hiding here breaks that loop.
-    el('admin-view').classList.add('hidden');
-    const main = document.querySelector('main');
-    if (main) main.classList.remove('show-admin');
-    if (window.showView) window.showView('trade');
-    else {
-      document.querySelectorAll('.bn-item').forEach((b) => b.classList.remove('active'));
-      const tradeNav = document.querySelector('.bn-item[data-view="trade"]');
-      if (tradeNav) tradeNav.classList.add('active');
+  function refreshTab() {
+    if (tab === 'overview') loadOverview();
+    else if (tab === 'users') loadUsers();
+    else if (tab === 'positions') loadPositions();
+    else if (tab === 'audit') loadAudit();
+  }
+
+  function fitCharts() {
+    for (const [id, rec] of charts) {
+      const host = el('pos-chart-' + id);
+      if (host && host.clientWidth) rec.chart.applyOptions({ width: host.clientWidth });
     }
   }
 
-  function enable() {
-    enabled = true;
-    // The admin latch survives page reloads: Telegram reloads the mini
-    // app often, and a slow/failed first account fetch used to leave the
-    // admin with no Admin button at all. The flag is set on any is_admin
-    // account response and cleared ONLY by a successful account response
-    // that is definitively non-admin — never on a fetch failure. Showing
-    // the button is harmless either way: every /api/admin/* call is
-    // server-gated, so a stale latch only ever opens an error view.
-    try { localStorage.setItem(LATCH_KEY, '1'); } catch {}
-    const nav = el('nav-admin');
-    if (nav) nav.classList.remove('hidden');
-    if (navWired) return;
-    navWired = true;
-    if (nav) nav.addEventListener('click', (e) => { e.preventDefault(); open(); });
-    const creditBtn = el('admin-credit-btn');
-    if (creditBtn) creditBtn.addEventListener('click', credit);
-    // Per-chart timeframe: one delegated listener on the container, so
-    // it survives the card rebuilds (each card carries its own tf row).
-    const adminPosWrap = el('admin-positions');
-    if (adminPosWrap) adminPosWrap.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-pos-tf]');
-      if (!btn) return;
-      const card = btn.closest('[data-pos-id]');
-      if (!card) return;
-      setPosTf(card.dataset.posId, btn.dataset.posTf);
+  function wire() {
+    if (wired) return;
+    wired = true;
+    el('admin-tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-at]'); if (b) setTab(b.dataset.at); });
+    el('adm-dir').addEventListener('click', (e) => { const b = e.target.closest('[data-dir]'); if (b) setCreditDir(b.dataset.dir); });
+    el('admin-credit-btn').addEventListener('click', credit);
+    el('admin-search').addEventListener('input', (e) => {
+      clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(() => { userQuery = e.target.value.trim(); loadUsers(); }, 250);
     });
-    window.addEventListener('resize', () => {
-      for (const [id, rec] of charts) {
-        const host = el('pos-chart-' + id);
-        if (host && host.clientWidth) rec.chart.applyOptions({ width: host.clientWidth });
+    el('admin-sort').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-s]');
+      if (!b) return;
+      userSort = b.dataset.s;
+      el('admin-sort').querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c === b));
+      loadUsers();
+    });
+    el('admin-users').addEventListener('click', (e) => { const r = e.target.closest('[data-user]'); if (r) openUser(r.dataset.user); });
+    el('admin-positions').addEventListener('click', async (e) => {
+      const tfb = e.target.closest('[data-pos-tf]');
+      if (tfb) { const card = tfb.closest('[data-pos-id]'); if (card) setPosTf(card.dataset.posId, tfb.dataset.posTf); return; }
+      const u = e.target.closest('[data-open-user]');
+      if (u) return openUser(u.dataset.openUser);
+      const fc = e.target.closest('[data-force-close]');
+      if (fc) {
+        if (!confirm('Force-close this position at the current mark price?')) return;
+        try {
+          await api('/api/admin/position/close', { method: 'POST', body: JSON.stringify({ positionId: Number(fc.dataset.forceClose) }) });
+          toast('Position closed');
+          loadPositions(); loadOverview();
+        } catch (err) { toast(err.message, 'err'); }
       }
     });
+    window.addEventListener('resize', fitCharts);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+    setCreditDir('credit');
   }
 
-  function clearLatch() {
-    try { localStorage.removeItem(LATCH_KEY); } catch {}
-    if (!enabled) return;
-    enabled = false;
-    const nav = el('nav-admin');
-    if (nav) { nav.classList.add('hidden'); nav.classList.remove('active'); }
-  }
+  function stopTimers() { timers.forEach(clearInterval); timers = []; }
 
-  function restoreLatch() {
-    let latched = false;
-    try { latched = localStorage.getItem(LATCH_KEY) === '1'; } catch {}
-    if (latched) enable();
-  }
-
-  const LATCH_KEY = 'avenra_admin';
-  let navWired = false;
-  window.AdminPanel = { enable, open, close, clearLatch, restoreLatch };
-  // Show the Admin item at once on a reload if a previous session latched
-  // it, instead of waiting for the first account fetch to confirm admin.
-  restoreLatch();
+  window.App.register('admin', {
+    el: document.getElementById('admin-view'),
+    enter() {
+      wire();
+      setTab(tab);
+      stopTimers();
+      // Overview is always refreshed (feeds the health chip); positions poll faster.
+      timers.push(setInterval(() => { if (tab === 'overview') loadOverview(); else if (tab === 'users') loadUsers(); }, 15000));
+      timers.push(setInterval(() => { if (tab === 'positions') loadPositions(); }, 5000));
+    },
+    leave() {
+      stopTimers();
+      closeSheet();
+    },
+  });
 })();
