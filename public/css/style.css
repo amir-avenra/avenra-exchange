@@ -128,7 +128,7 @@ input, select { font-family: inherit; }
   background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
   border-radius: var(--radius); padding: 7px 12px; font-size: 14px;
 }
-.tb-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: 0 0 auto; }
+.tb-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); flex: 0 0 auto; }
 .total-balance b { font-size: 15px; }
 .tb-unit { color: var(--muted); font-size: 12px; }
 
@@ -163,7 +163,7 @@ main { max-width: 1080px; margin: 0 auto; }
   padding: 10px 12px 0;
 }
 .ph-symbol { font-weight: 800; font-size: 16px; }
-.ph-price { font-weight: 800; font-size: 20px; color: var(--accent); }
+.ph-price { font-weight: 800; font-size: 20px; color: var(--text); }
 .ph-change { font-size: 13px; color: var(--muted); }
 .ph-change.num-up { color: var(--green); }
 .ph-change.num-down { color: var(--red); }
@@ -182,14 +182,14 @@ main { max-width: 1080px; margin: 0 auto; }
   background: transparent; border: none; color: var(--muted);
   border-radius: 6px; padding: 4px 9px; font-size: 13px; font-weight: 600;
 }
-.tf-btn.active { color: var(--accent); background: var(--panel-2); }
+.tf-btn.active { color: var(--text); background: var(--panel-2); }
 
 .ind-row { display: flex; gap: 6px; align-items: center; padding: 8px 12px 0; flex-wrap: wrap; }
 .chip {
   background: transparent; border: 1px solid var(--border); color: var(--muted);
   border-radius: 6px; padding: 3px 9px; font-size: 12px; font-weight: 700;
 }
-.chip.active { color: var(--accent); border-color: var(--accent); }
+.chip.active { color: var(--text); border-color: var(--border); }
 
 /* OHLC legend: wraps onto extra lines, each item stays on one line — never overlaps. */
 .ohlc {
@@ -290,7 +290,7 @@ main > .panel, #trade-view > .panel, #admin-view > .panel { margin: 12px 12px 0;
 .seg button.sell-on { background: var(--red); color: #2b060a; border-color: var(--red); }
 .seg button.long-on { background: var(--green); color: #06281c; border-color: var(--green); }
 .seg button.short-on { background: var(--red); color: #2b060a; border-color: var(--red); }
-.seg button.type-on { background: var(--accent); color: #06281c; border-color: var(--accent); }
+.seg button.type-on { background: rgba(255,255,255,.1); color: var(--text); border-color: var(--border); }
 
 .field { margin-bottom: 10px; }
 .field label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
@@ -306,7 +306,7 @@ main > .panel, #trade-view > .panel, #admin-view > .panel { margin: 12px 12px 0;
   flex: 1; background: var(--panel-2); border: 1px solid var(--border);
   color: var(--muted); border-radius: 6px; padding: 4px 0; font-size: 12px;
 }
-.pct-row button.type-on { background: var(--accent); color: #06281c; border-color: var(--accent); }
+.pct-row button.type-on { background: rgba(255,255,255,.1); color: var(--text); border-color: var(--border); }
 .info-line { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; padding: 2px 0; }
 .info-line b { color: var(--text); font-weight: 600; }
 .submit {
@@ -380,7 +380,7 @@ th:first-child, td:first-child { text-align: left; }
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
   padding: 14px 16px; margin: 12px 12px 0;
 }
-.wallet-total b { color: var(--accent); font-size: 22px; }
+.wallet-total b { color: var(--text); font-size: 22px; }
 .uid-row { display: flex; align-items: center; gap: 8px; padding: 12px 12px 0; }
 .uid-chip {
   background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
