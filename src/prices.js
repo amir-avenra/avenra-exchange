@@ -22,6 +22,16 @@ function getAll() {
   return out;
 }
 
+/** per-symbol feed health for the admin panel */
+function status() {
+  const out = {};
+  for (const s of SYMBOLS) {
+    const c = cache[s];
+    out[s] = { price: c ? c.price : null, age_ms: c ? Date.now() - c.ts : null, fresh: getPrice(s) !== null };
+  }
+  return out;
+}
+
 /** true when every pair has a fresh quote */
 function isFresh() {
   return SYMBOLS.every((s) => getPrice(s) !== null);
@@ -70,4 +80,4 @@ function start() {
   return refresh();
 }
 
-module.exports = { SYMBOLS, HOSTS, getPrice, getAll, fetchOnce, refresh, start, isFresh, _cache: cache };
+module.exports = { SYMBOLS, HOSTS, getPrice, getAll, fetchOnce, refresh, start, isFresh, status, _cache: cache };
