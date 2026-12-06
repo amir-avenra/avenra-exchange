@@ -16,6 +16,8 @@
     klines: [], // {time, open, high, low, close, volume}
     lastPrice: null,
     ticker24: {}, // symbol -> 24h change %
+    ticker24Full: {}, // symbol -> { high, low, quoteVolume }
+    locked: {}, // funds reserved by open limit orders, by asset
     balances: {},
     serverPrices: {},
     openPositions: [], // open futures positions for the current uid
@@ -893,11 +895,10 @@
   // ---------- balances / account ----------
   async function refreshBalances() {
     try {
-      const data = await api('/api/account');
+      const data = await window.App.Session.get();
       state.balances = data.balances;
+      state.locked = data.locked || {};
       renderBalances();
-      // Admins get the separate Admin panel (Telegram mini app).
-      if (data.is_admin && window.AdminPanel) window.AdminPanel.enable();
     } catch (err) {
       toast(err.message, 'err');
     }
@@ -925,10 +926,19 @@
     // total understates the account while a trade is open.
     let total = state.openValue || 0;
     for (const [asset, amount] of Object.entries(state.balances)) total += assetValue(asset, amount);
+    for (const [asset, amount] of Object.entries(state.locked || {})) total += assetValue(asset, amount); // reserved by limit orders
     const totalEl = document.getElementById('total-balance-value');
     if (totalEl) totalEl.textContent = fmtNum(total, 2);
     updateSpotPreview();
     updateFuturesPreview();
+  }
+
+  // 1.2B / 345.6M / 12.3K — a volume figure a human can read at a glance.
+  function compactUsd(v) {
+    const n = Number(v);
+    if (!isFinite(n)) return '—';
+    const u = [[1e9, 'B'], [1e6, 'M'], [1e3, 'K']].find(([d]) => n >= d);
+    return '$' + (u ? (n / u[0]).toFixed(1) + u[1] : n.toFixed(0));
   }
 
   // ---------- pair cards / pair header ----------
@@ -940,6 +950,11 @@
     if (iconEl) iconEl.src = '/img/' + BASE_OF[sym].toLowerCase() + '.svg';
     const priceEl = document.getElementById('pair-price');
     if (priceEl) priceEl.textContent = state.lastPrice ? fmtPrice(sym, state.lastPrice) : '—';
+    const full = state.ticker24Full[sym];
+    const setTxt = (id, v) => { const n = document.getElementById(id); if (n) n.textContent = v; };
+    setTxt('ph-high', full ? fmtPrice(sym, full.high) : '—');
+    setTxt('ph-low', full ? fmtPrice(sym, full.low) : '—');
+    setTxt('ph-vol', full ? compactUsd(full.quoteVolume) : '—');
     const chEl = document.getElementById('pair-change');
     const chg = state.ticker24[sym];
     if (chEl) {
@@ -959,6 +974,7 @@
       for (const row of rows) {
         const change = Number(row.priceChangePercent);
         state.ticker24[row.symbol] = change;
+        state.ticker24Full[row.symbol] = { high: row.highPrice, low: row.lowPrice, quoteVolume: row.quoteVolume };
         const card = document.querySelector(`.pair-card[data-symbol="${row.symbol}"]`);
         if (!card) continue;
         const priceEl = card.querySelector('.pc-price');
@@ -1002,10 +1018,16 @@
     state.mode = mode;
     document.getElementById('spot-panel').classList.toggle('hidden', mode !== 'spot');
     document.getElementById('futures-panel').classList.toggle('hidden', mode !== 'futures');
-    // Keep the bottom nav in sync: the bottom keys are now the ONLY
-    // Spot/Futures switch (the in-view tabs were removed — two switches
-    // controlling one mode kept confusing the nav highlight).
-    document.querySelectorAll('.bn-item[data-view="trade"]').forEach((el) => el.classList.toggle('active', el.dataset.mode === mode));
+    // The dock (app.js) owns tab highlighting; here we only reflect the
+    // mode in the ticker header so the page itself says where you are.
+    const chip = document.getElementById('mode-chip');
+    if (chip) { chip.textContent = mode === 'futures' ? 'FUTURES' : 'SPOT'; chip.dataset.mode = mode; }
+    const line = document.getElementById('mode-line');
+    if (line) line.textContent = mode === 'futures'
+      ? 'Trade up to 50x with USDT margin. Your loss is capped at the margin you put in.'
+      : 'Own the asset. No leverage, no liquidation, 0% fee.';
+    document.body.dataset.mode = mode;
+    updateRisk();
   }
 
   function setBookTab(tab) {
@@ -1074,6 +1096,18 @@
     const fee = 0; // KCEX spot fee is 0%
     const totalEl = document.getElementById('spot-total');
     if (totalEl) totalEl.textContent = price ? `${fmtUsd(total)}  ·  Fee ${fmtUsd(fee)}` : '—';
+    {
+      const need = state.spotSide === 'buy' ? total : qty;
+      const have = state.spotSide === 'buy' ? availUsdt : availBase;
+      const unit = state.spotSide === 'buy' ? 'USDT' : base;
+      if (!qty) setHint('spot-hint', '', state.spotSide === 'buy' ? `You have <b>${fmtNum(availUsdt, 2)} USDT</b> to spend.` : `You have <b>${fmtNum(availBase)} ${base}</b> to sell.`);
+      else if (state.spotSide === 'buy' && price && total < 1) setHint('spot-hint', 'warn', 'The minimum buy is <b>1 USDT</b>.');
+      else if (need > have + 1e-9) setHint('spot-hint', 'bad', `Not enough ${unit}. You have <b>${fmtNum(have, state.spotSide === 'buy' ? 2 : 6)}</b>, this needs <b>${fmtNum(need, state.spotSide === 'buy' ? 2 : 6)}</b>.`);
+      else if (price) setHint('spot-hint', 'good', state.spotSide === 'buy'
+        ? `You will receive about <b>${fmtNum(qty, 6)} ${base}</b> for <b>${fmtUsd(total)}</b>.`
+        : `You will receive about <b>${fmtUsd(total)}</b> for <b>${fmtNum(qty, 6)} ${base}</b>.`);
+      else setHint('spot-hint', '', '');
+    }
     const btn = document.getElementById('spot-submit');
     if (btn) {
       btn.textContent = state.spotSide === 'buy' ? `Buy ${base}` : `Sell ${base}`;
@@ -1198,6 +1232,14 @@
     if (liqEl) liqEl.textContent = liq ? fmtPrice(state.symbol, liq) : '—';
     const entryEl = document.getElementById('fut-entry');
     if (entryEl) entryEl.textContent = mark ? fmtPrice(state.symbol, mark) : '—';
+    {
+      const avail = Number(state.balances.USDT || 0);
+      const long = state.futSide === 'long';
+      if (!qty) setHint('fut-hint', '', `You have <b>${fmtNum(avail, 2)} USDT</b> available as margin.`);
+      else if (total < 1) setHint('fut-hint', 'warn', 'The minimum is <b>1 USDT</b> of margin + fee.');
+      else if (total > avail + 1e-9) setHint('fut-hint', 'bad', `Not enough margin. This needs <b>${fmtUsd(total)}</b>, you have <b>${fmtUsd(avail)}</b>.`);
+      else setHint('fut-hint', 'good', `${long ? 'Profits if' : 'Profits if'} ${base} goes <b>${long ? 'up' : 'down'}</b>. Exposure <b>${fmtUsd(qty * mark)}</b> for <b>${fmtUsd(total)}</b>. Liquidation near <b>${liq ? fmtPrice(state.symbol, liq) : '—'}</b>.`);
+    }
     const btn = document.getElementById('fut-submit');
     if (btn) {
       btn.textContent = state.futSide === 'long' ? `Open Long ${base}` : `Open Short ${base}`;
@@ -1253,11 +1295,35 @@
     document.getElementById('fut-short-btn').classList.toggle('short-on', side === 'short');
     updateFuturesPreview();
   }
+  // Plain-language risk for the chosen leverage: how far the price may move
+  // against you before the position is liquidated (≈ 100/lev − 0.5 %).
+  function updateRisk() {
+    const box = document.getElementById('lev-risk');
+    if (!box) return;
+    const lev = state.leverage;
+    const dist = Math.max(0.1, 100 / lev - 0.5);
+    const level = lev <= 3 ? 0 : lev <= 10 ? 1 : lev <= 20 ? 2 : lev <= 35 ? 3 : 4;
+    const names = ['Low risk', 'Moderate risk', 'High risk', 'Very high risk', 'Extreme risk'];
+    box.dataset.level = String(level);
+    box.querySelectorAll('.risk-bar i').forEach((el, i) => el.classList.toggle('on', i <= level));
+    const t = document.getElementById('lev-risk-text');
+    if (t) t.innerHTML = `<b>${names[level]}</b> · liquidated if the price moves ${dist.toFixed(dist < 10 ? 1 : 0)}% against you`;
+  }
+
+  // One friendly sentence under each form: what will happen, or what is wrong.
+  function setHint(id, kind, html) {
+    const n = document.getElementById(id);
+    if (!n) return;
+    n.className = 'hint' + (kind ? ' ' + kind : '');
+    n.innerHTML = html || '';
+  }
+
   function setLeverage(lev) {
     state.leverage = lev;
     document.querySelectorAll('.lev-btn').forEach((el) => el.classList.toggle('type-on', Number(el.dataset.lev) === lev));
     document.getElementById('fut-lev-range').value = lev;
     document.getElementById('fut-lev-label').textContent = lev + 'x';
+    updateRisk();
     updateFuturesPreview();
     syncFutFromUsdt(); // leverage changed: qty follows the entered USDT amount
   }
@@ -1546,6 +1612,19 @@
   // Public handle for the Home/Profile views: open Trade, switch the
   // pair, and build the chart on first use.
   window.TradeApp = { setMode, setSymbol, ensureChart, getMode: () => state.mode };
+
+  // Spot and Futures are two tabs over ONE view. app.js shows/hides the
+  // DOM; this tells the view which mode it is in.
+  document.addEventListener('DOMContentLoaded', () => {
+    const tradeView = {
+      el: document.getElementById('trade-view'),
+      enter({ name }) { ensureChart(); setMode(name); },
+      mode(name) { setMode(name); },
+      leave() {},
+    };
+    window.App.register('spot', tradeView);
+    window.App.register('futures', tradeView);
+  });
 
   document.addEventListener('DOMContentLoaded', init);
 })();
