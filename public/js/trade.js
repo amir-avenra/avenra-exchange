@@ -620,6 +620,13 @@
 
   // ---------- websocket (best-effort only; polling is the primary path) ----------
   function connectWs() {
+    // Commodities have no Binance stream: REST polling is the only feed,
+    // so do not open (and do not keep reconnecting) a dead websocket.
+    if (typeof COMMODITY_SYMBOLS !== 'undefined' && COMMODITY_SYMBOLS.includes(state.symbol)) {
+      if (state.ws) { try { state.ws.close(); } catch { /* ignore */ } state.ws = null; }
+      clearTimeout(state.wsReconnectTimer);
+      return;
+    }
     if (state.ws) { try { state.ws.close(); } catch { /* ignore */ } state.ws = null; }
     clearTimeout(state.wsReconnectTimer);
     const sym = state.symbol.toLowerCase();
