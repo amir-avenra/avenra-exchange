@@ -300,6 +300,7 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
 
   // ---- commodities (Yahoo feed: gold, silver, oil) ----------------------
   await t('yahoo: quote + klines convert to Binance shapes', async () => {
+    yahoo._clearCache();
     const base = 1780000000; // a Monday 00:00 UTC, 15m grid
     const candles = [];
     for (let i = 0; i < 5; i++) candles.push([base + i * 900, 3700 + i, 3705 + i, 3698 + i, 3702 + i, 100 + i]);
@@ -321,6 +322,7 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
   });
 
   await t('yahoo: 4h candles aggregate four 1h candles', async () => {
+    yahoo._clearCache();
     const base = 1780000000;
     const candles = [];
     for (let i = 0; i < 8; i++) candles.push([base + i * 3600, 100 + i, 105 + i, 99 + i, 102 + i, 10]);
@@ -331,6 +333,21 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     assert.strictEqual(kl[0][2], '108'); // max high of hours 1-4
     assert.strictEqual(kl[0][3], '99');  // min low of hours 1-4
     assert.strictEqual(kl[0][5], '40');  // summed volume
+  });
+
+  await t('yahoo: quote + klines are cached (one upstream fetch)', async () => {
+    yahoo._clearCache();
+    let calls = 0;
+    const counting = async () => { calls++; return { ok: true, json: async () => yahooChart({ candles: [[1780000000, 3700, 3705, 3698, 3702, 100]] }) }; };
+    const q1 = await yahoo.getQuote('XAUUSDT', counting);
+    const q2 = await yahoo.getQuote('XAUUSDT', counting);
+    assert.strictEqual(q1, q2, 'second quote comes from cache');
+    assert.strictEqual(calls, 1, 'one upstream fetch for two quotes, got ' + calls);
+    const k1 = await yahoo.getKlines('XAUUSDT', '15m', 5, counting);
+    const k2 = await yahoo.getKlines('XAUUSDT', '15m', 5, counting);
+    assert.strictEqual(k1, k2, 'second klines comes from cache');
+    assert.strictEqual(calls, 2, 'one upstream fetch for two klines calls, got ' + calls);
+    yahoo._clearCache();
   });
 
   await t('yahoo: synthetic book + trades are Binance-shaped', async () => {
@@ -347,6 +364,7 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
   });
 
   await t('routes: commodity klines/depth/trades/ticker24 + spot + futures', async () => {
+    yahoo._clearCache();
     const { store, router } = await setup({ XAUUSDT: '3783.30' });
     const base = 1780000000;
     const candles = [];
