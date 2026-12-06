@@ -231,5 +231,63 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     assert.strictEqual(r.body.change, 0);
   });
 
+
+  await t('admin: debit/credit with audit, search/sort, user card, freeze, force-close, cancel order', async () => {
+    const { store, prices, router } = await setup();
+    const A = (m, path, o = {}) => call(router, m, path, { id: 999, ...o });
+    // debit
+    let r = await A('POST', '/admin/credit', { body: { uid: '1', asset: 'USDT', amount: '100', direction: 'debit', note: 'fix' } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.strictEqual(D(r.body.balance).toString(), '900');
+    r = await A('POST', '/admin/credit', { body: { uid: '1', asset: 'USDT', amount: '5000', direction: 'debit' } });
+    assert.strictEqual(r.status, 400, 'cannot debit more than the balance');
+    assert.strictEqual(D((await store.getBalances('tg:1')).USDT).toString(), '900');
+    // non-admin is rejected everywhere
+    for (const [m, p] of [['GET', '/admin/overview'], ['GET', '/admin/users'], ['GET', '/admin/user'], ['GET', '/admin/audit'], ['POST', '/admin/freeze'], ['POST', '/admin/position/close'], ['POST', '/admin/order/cancel']]) {
+      assert.strictEqual((await call(router, m, p, { id: 1, query: { uid: '1' }, body: { uid: '1' } })).status, 403, p);
+    }
+    // overview + health
+    r = await A('GET', '/admin/overview');
+    assert.strictEqual(r.status, 200); assert.strictEqual(r.body.users >= 1, true); assert.ok(r.body.health && r.body.health.db === true);
+    // search & sort
+    await store.ensureAccount('tg:2'); await store.adminCredit('tg:2', 'USDT', '5000', 'x');
+    r = await A('GET', '/admin/users', { query: { q: '2' } });
+    assert.ok(r.body.users.every((u) => String(u.telegram_id).includes('2')));
+    r = await A('GET', '/admin/users', { query: { sort: 'equity' } });
+    assert.strictEqual(String(r.body.users[0].telegram_id), '2');
+    // user card with a position and an order
+    const pos = await call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'long', leverage: 5, amount: '100' } });
+    const ord = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'ETHUSDT', side: 'buy', type: 'limit', qty: '0.1', price: '3500' } });
+    r = await A('GET', '/admin/user', { query: { uid: '1' } });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.body.positions.length, 1); assert.strictEqual(r.body.orders.length, 1); assert.ok(r.body.ledger.length > 3);
+    assert.strictEqual(D(r.body.equity).gt(800), true);
+    // freeze: no new risk, but exits still work
+    assert.strictEqual((await A('POST', '/admin/freeze', { body: { uid: '999', frozen: true } })).status, 400, 'cannot freeze yourself');
+    assert.strictEqual((await A('POST', '/admin/freeze', { body: { uid: '1', frozen: true, reason: 'test' } })).status, 200);
+    let f = await call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'long', leverage: 5, amount: '10' } });
+    assert.strictEqual(f.status, 403);
+    f = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'market', qty: '0.0001' } });
+    assert.strictEqual(f.status, 403);
+    f = await call(router, 'POST', '/spot/cancel', { id: 1, body: { orderId: ord.body.order.id } });
+    assert.strictEqual(f.status, 200, 'cancel still allowed while frozen');
+    assert.strictEqual((await call(router, 'GET', '/account', { id: 1 })).body.frozen, true);
+    // force close by admin (works on frozen user), exactly once
+    r = await A('POST', '/admin/position/close', { body: { positionId: pos.body.position.id } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    r = await A('POST', '/admin/position/close', { body: { positionId: pos.body.position.id } });
+    assert.strictEqual(r.status, 400);
+    assert.strictEqual((await A('POST', '/admin/freeze', { body: { uid: '1', frozen: false } })).status, 200);
+    assert.strictEqual((await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'market', qty: '0.0001' } })).status, 200);
+    // admin cancels someone's order
+    const o2 = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'ETHUSDT', side: 'buy', type: 'limit', qty: '0.1', price: '3500' } });
+    r = await A('POST', '/admin/order/cancel', { body: { orderId: o2.body.order.id } });
+    assert.strictEqual(r.status, 200);
+    // audit trail has it all
+    r = await A('GET', '/admin/audit');
+    const acts = r.body.entries.map((e) => e.action);
+    for (const a of ['debit', 'freeze', 'unfreeze', 'force_close', 'cancel_order']) assert.ok(acts.includes(a), a + ' missing from audit: ' + acts);
+  });
+
   console.log(`\n${passed} passed`);
 })();
