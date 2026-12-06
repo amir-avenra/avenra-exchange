@@ -342,11 +342,14 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     const q1 = await yahoo.getQuote('XAUUSDT', counting);
     const q2 = await yahoo.getQuote('XAUUSDT', counting);
     assert.strictEqual(q1, q2, 'second quote comes from cache');
-    assert.strictEqual(calls, 1, 'one upstream fetch for two quotes, got ' + calls);
+    // One fetchChart races 3 routes (query1 + query2 + proxy), so one
+    // upstream fetchChart = 3 fetch calls; the cache still means only one
+    // fetchChart per TTL window.
+    assert.strictEqual(calls, 3, 'one fetchChart (3 raced routes) for two quotes, got ' + calls);
     const k1 = await yahoo.getKlines('XAUUSDT', '15m', 5, counting);
     const k2 = await yahoo.getKlines('XAUUSDT', '15m', 5, counting);
     assert.strictEqual(k1, k2, 'second klines comes from cache');
-    assert.strictEqual(calls, 2, 'one upstream fetch for two klines calls, got ' + calls);
+    assert.strictEqual(calls, 6, 'one fetchChart (3 raced routes) for two klines calls, got ' + calls);
     yahoo._clearCache();
   });
 
@@ -365,6 +368,33 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     assert.ok(result && result.meta && Number(result.meta.regularMarketPrice) === 3783.3, 'proxy chart returned');
     assert.ok(seen.some((u) => String(u).includes('allorigins')), 'proxy was tried, got: ' + seen.join(' | '));
     assert.ok(seen.some((u) => String(u).includes('query1')), 'direct query1 was tried first');
+    yahoo._clearCache();
+  });
+
+  // Routes are RACED in parallel: a slow direct host must not block a
+  // fast proxy (the old sequential retry waited 8s per route = 24s).
+  await t('yahoo: fetchChart races routes — slow direct does not block fast proxy', async () => {
+    yahoo._clearCache();
+    const chart = yahooChart({ candles: [[1780000000, 3700, 3705, 3698, 3702, 100]] });
+    const fetchMock = async (url) => {
+      if (String(url).startsWith('https://api.allorigins.win/')) return { ok: true, json: async () => chart };
+      await new Promise((r) => setTimeout(r, 300)); // slow direct hosts
+      return { ok: true, json: async () => chart };
+    };
+    const start = Date.now();
+    const result = await yahoo.fetchChart('GC=F', '5d', '15m', fetchMock);
+    const took = Date.now() - start;
+    assert.ok(result && result.meta, 'chart returned');
+    assert.ok(took < 200, 'fast route won without waiting for the slow one, took ' + took + 'ms');
+    yahoo._clearCache();
+  });
+
+  // All three routes failing -> null (the caller turns it into a 502).
+  await t('yahoo: fetchChart returns null when every route fails', async () => {
+    yahoo._clearCache();
+    const fetchMock = async () => ({ ok: false, status: 429, json: async () => ({}) });
+    const result = await yahoo.fetchChart('GC=F', '5d', '15m', fetchMock);
+    assert.strictEqual(result, null, 'null when all routes fail');
     yahoo._clearCache();
   });
 
