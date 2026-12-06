@@ -1499,7 +1499,7 @@
           : `${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}`;
         const pnlCls = pnl == null ? '' : (pnl >= 0 ? 'num-up' : 'num-down');
         return `<tr>
-        <td>${new Date(t.created_at).toLocaleTimeString('en-GB')}</td>
+        <td>${new Date(t.created_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</td>
         <td class="${t.side === 'buy' ? 'num-up' : 'num-down'}">${t.side.toUpperCase()}</td>
         <td>${fmtPrice(t.symbol, t.price)}</td>
         <td>${fmtQty(t.symbol, t.qty)}</td>
