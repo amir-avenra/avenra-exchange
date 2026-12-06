@@ -114,40 +114,87 @@ function fmtAlertNum(n, digits = 2) {
   return v.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: digits });
 }
 
+// Money in USDT: always exactly 2 decimals, so +$37.70 never shows as +$37.7.
+function fmtMoney(n) {
+  const v = Number(n);
+  if (!isFinite(v)) return String(n);
+  return v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+// Signed USDT amount: +$37.70 / -$12.34 (sign in front of the $, never $-37.70).
+function fmtSignedUsd(n) {
+  const v = Number(n);
+  if (!isFinite(v)) return String(n);
+  return (v >= 0 ? '+' : '-') + '$' + fmtMoney(Math.abs(v));
+}
+
 // Pure function (no network) so tests can check the message text.
+// Layout rules: one fact per line, every value labelled, entry and exit
+// on separate lines (never crammed together with a backwards arrow),
+// money always with 2 decimals.
 function formatTradeAlert(ev) {
   if (!ev || !ev.type) return null;
   const who = ev.user_name ? `${ev.user} (${ev.user_name})` : (ev.user || '');
   const sym = String(ev.symbol || '').replace('USDT', '/USDT');
   const side = String(ev.side || '').toUpperCase();
+  const arrow = side === 'LONG' ? '📈' : '📉';
   const pct = (ev.balance_pct != null && isFinite(Number(ev.balance_pct)))
-    ? ` (${fmtAlertNum(ev.balance_pct, 1)}٪ از موجودی${ev.balance_asset ? ' ' + ev.balance_asset : ''})`
+    ? ` (${fmtAlertNum(ev.balance_pct, 1)}٪ از موجودی)`
     : '';
   if (ev.type === 'futures_open') {
-    return `🔔 معامله‌ی جدید — فیوچرز\n👤 ${who}\n📈 ${sym} · ${side} ${ev.leverage}x\n` +
-      `💰 مارجین: ${fmtAlertNum(ev.margin)} USDT${pct}\n` +
-      `🎯 ورود: ${fmtAlertNum(ev.entry_price)}\n💥 لیکویید: ${fmtAlertNum(ev.liquidation_price)}`;
+    const lines = [
+      '🔔 معامله‌ی جدید — فیوچرز',
+      `👤 کاربر: ${who}`,
+      `${arrow} ${sym} · ${side} ${ev.leverage}x`,
+      `💰 مارجین: ${fmtMoney(ev.margin)} USDT${pct}`,
+      `🎯 ورود: ${fmtMoney(ev.entry_price)}`,
+    ];
+    if (ev.tp_price != null) lines.push(`🟢 حد سود: ${fmtMoney(ev.tp_price)}`);
+    if (ev.sl_price != null) lines.push(`🔴 حد ضرر: ${fmtMoney(ev.sl_price)}`);
+    lines.push(`💥 لیکویید: ${fmtMoney(ev.liquidation_price)}`);
+    return lines.join('\n');
   }
   if (ev.type === 'futures_close') {
     const pnl = Number(ev.realized_pnl || 0);
-    const why = ev.reason === 'tp' ? ' (حد سود ✅)' : ev.reason === 'sl' ? ' (حد ضرر 🛑)' : '';
-    return `🔔 بسته‌شدن معامله — فیوچرز${why}\n👤 ${who}\n📉 ${sym} · ${side} ${ev.leverage}x\n` +
-      `🎯 ورود: ${fmtAlertNum(ev.entry_price)} ← خروج: ${fmtAlertNum(ev.close_price)}\n` +
-      `💵 سود/زیان: ${pnl >= 0 ? '+' : ''}$${fmtAlertNum(pnl)}`;
+    const fee = Number(ev.fee || 0);
+    const margin = Number(ev.margin || 0);
+    const roe = margin ? (pnl / margin) * 100 : null;
+    const why = ev.reason === 'tp' ? '✅ حد سود (TP)'
+      : ev.reason === 'sl' ? '🛑 حد ضرر (SL)'
+      : ev.reason === 'manual' ? '👋 بستن دستی' : '';
+    const lines = [
+      '🔔 بسته‌شدن معامله — فیوچرز',
+      ...(why ? [why] : []),
+      `👤 کاربر: ${who}`,
+      `${arrow} ${sym} · ${side} ${ev.leverage}x`,
+      `🎯 ورود: ${fmtMoney(ev.entry_price)}`,
+      `🚪 خروج: ${fmtMoney(ev.close_price)}`,
+      `💵 سود/زیان: ${fmtSignedUsd(pnl)}`,
+    ];
+    if (ev.fee != null) lines.push(`💸 کارمزد: $${fmtMoney(fee)}`);
+    if (roe !== null) lines.push(`📊 بازده: ${roe >= 0 ? '+' : ''}${roe.toFixed(2)}٪`);
+    return lines.join('\n');
   }
   if (ev.type === 'futures_liquidated') {
     const pnl = Number(ev.realized_pnl || 0);
-    return `💥 لیکویید شد — فیوچرز\n👤 ${who}\n📉 ${sym} · ${side} ${ev.leverage}x\n` +
-      `🎯 ورود: ${fmtAlertNum(ev.entry_price)} · لیکویید: ${fmtAlertNum(ev.liquidation_price)}\n` +
-      `💵 زیان: ${pnl >= 0 ? '+' : ''}$${fmtAlertNum(pnl)}`;
+    const lines = [
+      '💥 لیکویید شد — فیوچرز',
+      `👤 کاربر: ${who}`,
+      `${arrow} ${sym} · ${side} ${ev.leverage}x`,
+      `🎯 ورود: ${fmtMoney(ev.entry_price)}`,
+      `💥 قیمت لیکویید: ${fmtMoney(ev.liquidation_price)}`,
+      `💵 سود/زیان: ${fmtSignedUsd(pnl)}`,
+    ];
+    if (ev.fee != null) lines.push(`💸 کارمزد: $${fmtMoney(Number(ev.fee || 0))}`);
+    return lines.join('\n');
   }
   if (ev.type === 'spot_fill') {
     const base = String(ev.symbol || '').replace('USDT', '');
     const verb = ev.side === 'buy' ? '🟢 خرید' : '🔴 فروش';
     const money = ev.side === 'buy'
-      ? `💰 مجموع: ${fmtAlertNum(ev.total)} USDT${pct}`
-      : `💰 دریافت: ${fmtAlertNum(ev.total)} USDT${pct}`;
-    return `🔔 معامله‌ی جدید — اسپات\n👤 ${who}\n${verb} ${base} (${fmtAlertNum(ev.qty, 6)}) @ ${fmtAlertNum(ev.price)}\n${money}`;
+      ? `💰 مجموع: ${fmtMoney(ev.total)} USDT${pct}`
+      : `💰 دریافت: ${fmtMoney(ev.total)} USDT${pct}`;
+    return `🔔 معامله‌ی جدید — اسپات\n👤 کاربر: ${who}\n${verb} ${base} (${fmtAlertNum(ev.qty, 6)}) @ ${fmtMoney(ev.price)}\n${money}`;
   }
   return null;
 }
