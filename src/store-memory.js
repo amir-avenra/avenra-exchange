@@ -167,14 +167,26 @@ function createMemoryStore() {
     return { position: { ...p }, trade: t };
   }
 
-  async function adminCredit(uid, asset, amount, actor) {
+  async function adminCredit(uid, asset, amount, actor, note) {
     await store.ensureAccount(uid);
-    const balance = mv(uid, asset, D(amount), 'admin_credit', actor || null);
-    // Audit recorded in the same call as the credit (mirrors store-pg,
-    // where it is in the same transaction): no window where the money moved
-    // but the audit is missing.
-    audit(actor, 'credit', { uid, asset, amount: D(amount).toString(), balance });
-    return (balMap(uid).get(asset));
+    const neg = D(amount).isNegative();
+    if (neg && !has(uid, asset, D(amount).neg())) throw insufficient(asset);
+    const balance = mv(uid, asset, D(amount), neg ? 'admin_debit' : 'admin_credit', actor || null);
+    audit(actor, neg ? 'debit' : 'credit', { uid, asset, amount: D(amount).abs().toString(), balance: balance.toString(), note: note || null });
+    return balance.toString();
+  }
+
+  async function setFrozen(uid, frozen, reason, actor) {
+    const a = accounts.get(uid);
+    if (!a) return null;
+    a.frozen = !!frozen;
+    a.frozen_reason = frozen ? (reason || null) : null;
+    audit(actor, frozen ? 'freeze' : 'unfreeze', { uid, reason: reason || null });
+    return { uid, frozen: a.frozen, frozen_reason: a.frozen_reason };
+  }
+
+  async function auditLog(limit = 100) {
+    return audits.slice(-limit).reverse().map((a, i) => ({ id: audits.length - i, actor: a.actor, action: a.action, detail: a.detail, created_at: a.at }));
   }
 
   async function getLedger(uid, limit = 50, asset) {
@@ -194,32 +206,54 @@ function createMemoryStore() {
     return (snaps.get(uid) || []).filter((x) => x.t >= sinceMs).map((x) => ({ ts: new Date(x.t).toISOString(), value: x.v }));
   }
 
-  async function listUsersSummary(limit = 500) {
+  async function listUsersSummary(limit = 2000) {
     const out = [];
     for (const a of [...accounts.values()].sort((x, y) => (x.created_at < y.created_at ? 1 : -1)).slice(0, limit)) {
+      const mine = trades.filter((t) => t.uid === a.uid);
+      const open = [...positions.values()].filter((p) => p.status === 'open' && p.uid === a.uid);
+      const lockedOrders = {};
+      for (const o of orders.values()) if (o.uid === a.uid && o.status === 'open' && o.locked_asset) lockedOrders[o.locked_asset] = D(lockedOrders[o.locked_asset] || 0).plus(o.locked_amount).toString();
       out.push({
-        uid: a.uid, created_at: a.created_at,
+        locked_orders: lockedOrders,
+        uid: a.uid, created_at: a.created_at, frozen: !!a.frozen,
         balances: await store.getBalances(a.uid),
-        open_positions: [...positions.values()].filter((p) => p.status === 'open' && p.uid === a.uid).length,
-        trades: trades.filter((t) => t.uid === a.uid).length,
+        open_positions: open.length,
+        locked_margin: open.reduce((s, p) => s.plus(p.margin), D(0)).toString(),
+        trades: mine.length,
+        last_trade_at: mine.length ? mine[mine.length - 1].created_at : null,
       });
     }
     return out;
   }
 
   async function overview() {
-    let total = D(0);
-    for (const m of balances.values()) if (m.get('USDT')) total = total.plus(m.get('USDT'));
+    const day = Date.now() - 86400e3, week = Date.now() - 7 * 86400e3;
+    const t24 = trades.filter((t) => Date.parse(t.created_at) > day);
+    const open = [...positions.values()].filter((p) => p.status === 'open');
+    let usdt = D(0);
+    for (const m of balances.values()) if (m.get('USDT')) usdt = usdt.plus(m.get('USDT'));
+    const all = [...accounts.values()];
     return {
-      users: accounts.size,
-      total_usdt_balances: total.toString(),
-      open_positions: [...positions.values()].filter((p) => p.status === 'open').length,
+      users: all.length,
+      new_users_24h: all.filter((a) => Date.parse(a.created_at) > day).length,
+      new_users_7d: all.filter((a) => Date.parse(a.created_at) > week).length,
+      frozen_users: all.filter((a) => a.frozen).length,
+      active_users_24h: new Set(t24.map((t) => t.uid)).size,
+      total_usdt_balances: usdt.toString(),
+      open_positions: open.length,
+      open_notional: open.reduce((s, p) => s.plus(D(p.qty).mul(p.entry_price)), D(0)).toString(),
+      locked_margin: open.reduce((s, p) => s.plus(p.margin), D(0)).toString(),
+      open_orders: [...orders.values()].filter((o) => o.status === 'open').length,
       total_trades: trades.length,
+      trades_24h: t24.length,
+      volume_24h: t24.reduce((s, t) => s.plus(t.total || 0), D(0)).toString(),
+      fees_24h: t24.reduce((s, t) => s.plus(t.fee || 0), D(0)).toString(),
+      liquidations_24h: [...positions.values()].filter((p) => p.status === 'liquidated' && Date.parse(p.closed_at) > day).length,
     };
   }
 
   async function audit(actor, action, detail) { audits.push({ at: now(), actor, action, detail }); if (audits.length > 500) audits.shift(); }
-  Object.assign(extra, { marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, audit, async ping() { return true; }, async close() {} });
+  Object.assign(extra, { setFrozen, auditLog, marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, audit, async ping() { return true; }, async close() {} });
 
 
   const store = {
