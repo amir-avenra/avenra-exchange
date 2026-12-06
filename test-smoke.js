@@ -234,8 +234,8 @@ async function api(path, opts = {}) {
     });
     check('trade alert: futures open has side/price/margin/pct/liq',
       openAlert.includes('LONG') && openAlert.includes('10x') &&
-      openAlert.includes('58,510') && openAlert.includes('100 USDT') &&
-      openAlert.includes('10٪ از موجودی USDT') && openAlert.includes('52,729.88') &&
+      openAlert.includes('58,510') && openAlert.includes('100.00 USDT') &&
+      openAlert.includes('10٪ از موجودی)') && openAlert.includes('52,729.88') &&
       openAlert.includes('555 (@trader_one)') && openAlert.includes('BTC/USDT'));
     const closeAlert = formatTradeAlert({
       type: 'futures_close', user: '555', symbol: 'BTCUSDT', side: 'long', leverage: 10,
@@ -247,7 +247,7 @@ async function api(path, opts = {}) {
       qty: '0.01', price: '58510', total: '585.1', balance_pct: 58.5, balance_asset: 'USDT',
     });
     check('trade alert: spot buy has qty/price/total/pct',
-      spotAlert.includes('خرید BTC') && spotAlert.includes('585.1 USDT') && spotAlert.includes('58.5٪'));
+      spotAlert.includes('خرید BTC') && spotAlert.includes('585.10 USDT') && spotAlert.includes('58.5٪'));
     // notifyTrade with no token configured must not throw (best-effort).
     delete process.env.TELEGRAM_BOT_TOKEN;
     await notifyTrade({ type: 'futures_open', user: '555', symbol: 'BTCUSDT' });
