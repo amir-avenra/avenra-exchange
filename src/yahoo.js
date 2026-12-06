@@ -32,19 +32,42 @@ function rangeFor(yahooInterval) {
   return '5y'; // 1wk, 1mo
 }
 
+// ---- caching + failure logging -----------------------------------------
+// The server polls the feed every 2s and the chart every 2s per user, so
+// uncached Yahoo calls would be ~140 requests/min from one IP — Yahoo
+// rate-limits (429) or blocks that. A short cache keeps the request rate
+// ~15/min while the prices stay fresh enough for the engine (its staleness
+// limit is 30s). Concurrent callers for the same quote/klines share one
+// in-flight fetch instead of each firing their own.
+const QUOTE_TTL_MS = 20000;
+const KLINES_TTL_MS = 10000;
+const quoteCache = new Map(); // symbol -> { ts, data } | { pending }
+const klinesCache = new Map(); // symbol|interval|limit -> { ts, data } | { pending }
+const lastLogTs = {}; // symbol -> ms (failure logging, throttled)
+function logFailure(symbol, detail) {
+  const now = Date.now();
+  if (now - (lastLogTs[symbol] || 0) < 60000) return;
+  lastLogTs[symbol] = now;
+  console.error('[yahoo]', symbol, 'feed failed:', detail, '(check: curl the Yahoo chart URL from this server)');
+}
+function _clearCache() { quoteCache.clear(); klinesCache.clear(); }
+
 async function fetchChart(yahooSymbol, range, interval, fetchImpl = fetch) {
+  let lastDetail = 'no response';
   for (const host of YAHOO_HOSTS) {
     try {
       const url = `${host}/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?range=${range}&interval=${interval}`;
       const res = await fetchImpl(url, { headers: UA, signal: AbortSignal.timeout(8000) });
-      if (!res.ok) continue;
+      if (!res.ok) { lastDetail = `HTTP ${res.status} from ${host}`; continue; }
       const data = await res.json();
       const result = data && data.chart && data.chart.result && data.chart.result[0];
       // The meta alone is enough for a quote (when the market is closed
       // there may be no candles in the range, hence no timestamp).
       if (result && result.meta) return result;
-    } catch { /* try next host */ }
+      lastDetail = 'empty chart result';
+    } catch (err) { lastDetail = err && err.message ? err.message : String(err); }
   }
+  logFailure(yahooSymbol, lastDetail);
   return null;
 }
 
@@ -109,20 +132,53 @@ function toQuote(result, symbol) {
 async function getKlines(symbol, interval, limit, fetchImpl = fetch) {
   const yahooSymbol = MAP[symbol];
   if (!yahooSymbol) return null;
-  const yahooInterval = YAHOO_INTERVAL[interval] || '15m';
-  const result = await fetchChart(yahooSymbol, rangeFor(yahooInterval), yahooInterval, fetchImpl);
-  if (!result) return null;
-  return toKlines(result, interval, limit);
+  const key = `${symbol}|${interval}|${limit}`;
+  const now = Date.now();
+  const hit = klinesCache.get(key);
+  if (hit && hit.data !== undefined && now - hit.ts < KLINES_TTL_MS) return hit.data;
+  if (hit && hit.pending) return hit.pending;
+  const pending = (async () => {
+    const yahooInterval = YAHOO_INTERVAL[interval] || '15m';
+    const result = await fetchChart(yahooSymbol, rangeFor(yahooInterval), yahooInterval, fetchImpl);
+    if (!result) return null;
+    return toKlines(result, interval, limit);
+  })();
+  klinesCache.set(key, { pending });
+  try {
+    const data = await pending;
+    if (data) klinesCache.set(key, { ts: Date.now(), data });
+    else klinesCache.delete(key);
+    return data;
+  } catch (err) {
+    klinesCache.delete(key);
+    throw err;
+  }
 }
 
 async function getQuote(symbol, fetchImpl = fetch) {
   const yahooSymbol = MAP[symbol];
   if (!yahooSymbol) return null;
-  // 5d/15m has candles even when the market is closed (the 1d/1m range can
-  // come back with no candles at all); the meta carries the live price.
-  const result = await fetchChart(yahooSymbol, '5d', '15m', fetchImpl);
-  if (!result) return null;
-  return toQuote(result, symbol);
+  const now = Date.now();
+  const hit = quoteCache.get(symbol);
+  if (hit && hit.data !== undefined && now - hit.ts < QUOTE_TTL_MS) return hit.data;
+  if (hit && hit.pending) return hit.pending;
+  const pending = (async () => {
+    // 5d/15m has candles even when the market is closed (the 1d/1m range can
+    // come back with no candles at all); the meta carries the live price.
+    const result = await fetchChart(yahooSymbol, '5d', '15m', fetchImpl);
+    if (!result) return null;
+    return toQuote(result, symbol);
+  })();
+  quoteCache.set(symbol, { pending });
+  try {
+    const data = await pending;
+    if (data) quoteCache.set(symbol, { ts: Date.now(), data });
+    else quoteCache.delete(symbol);
+    return data;
+  } catch (err) {
+    quoteCache.delete(symbol);
+    throw err;
+  }
 }
 
 // No real order book exists for commodities (Yahoo is a price feed, not an
@@ -165,5 +221,5 @@ function syntheticTrades(price, limit = 30) {
 module.exports = {
   MAP, COMMODITY_SYMBOLS, isCommodity,
   YAHOO_INTERVAL, AGGREGATE_N, rangeFor, fetchChart, toKlines, toQuote,
-  getKlines, getQuote, syntheticBook, syntheticTrades,
+  getKlines, getQuote, syntheticBook, syntheticTrades, _clearCache,
 };
