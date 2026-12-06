@@ -19,6 +19,7 @@
     balances: {},
     serverPrices: {},
     openPositions: [], // open futures positions for the current uid
+    closedPositions: [], // closed futures positions (their entries feed the B/S chart markers)
     openValue: 0, // mark-to-market value of open positions: margin + uPnL
     recentTrades: [], // own filled trades (for B/S chart markers)
     spotSide: 'buy',
@@ -524,28 +525,56 @@
       `<div class="po-pnl">${pos.side === 'long' ? 'LONG' : 'SHORT'} · ${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}</div>`;
   }
 
-  // B/S markers: own filled trades, floored onto the current interval's
-  // candle (buy = B below the bar, sell = S above the bar).
+  // B/S markers (KCEX-style): every own fill on this pair, plotted on its
+  // candle as a dot with a B (buy) or S (sell) letter at the exact trade
+  // price — entries AND exits, so a whole round trip reads B…S (long) or
+  // S…B (short). Sources: filled trades (spot fills + futures closes) and
+  // futures positions (open + closed: opening a position writes no trade
+  // row, so its entry would otherwise never be marked). Several fills in
+  // one candle each get their own dot at their own price.
   function refreshTradeMarkers() {
     if (!candleSeries || !state.klines.length) return;
     const ivSec = INTERVAL_SECONDS[state.interval] || 900;
-    const byCandle = new Map();
+    const firstTime = state.klines[0].time;
+    const lastTime = state.klines[state.klines.length - 1].time;
+    const seen = new Set();
+    const markers = [];
+    const add = (timeSec, side, price) => {
+      const time = Math.floor(timeSec / ivSec) * ivSec;
+      if (!Number.isFinite(time) || time < firstTime || time > lastTime) return;
+      const p = Number(price);
+      if (!isFinite(p)) return;
+      const key = `${time}:${side}:${p}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      markers.push({
+        time,
+        position: side === 'buy' ? 'belowBar' : 'aboveBar',
+        color: side === 'buy' ? '#0ecb81' : '#f6465d',
+        shape: 'circle',
+        text: side === 'buy' ? 'B' : 'S',
+        price: p,
+      });
+    };
     for (const t of state.recentTrades || []) {
       const ts = Math.floor(new Date(t.created_at).getTime() / 1000);
       if (!Number.isFinite(ts)) continue;
-      byCandle.set(Math.floor(ts / ivSec) * ivSec, t.side);
+      add(ts, t.side, t.price);
     }
-    const markers = [...byCandle.entries()].sort((a, b) => a[0] - b[0]).map(([time, side]) => ({
-      time,
-      position: side === 'buy' ? 'belowBar' : 'aboveBar',
-      color: side === 'buy' ? '#0ecb81' : '#f6465d',
-      shape: side === 'buy' ? 'arrowUp' : 'arrowDown',
-      text: side === 'buy' ? 'B' : 'S',
-    }));
-    const key = JSON.stringify(markers);
+    // Futures entries: a long opens with a buy, a short with a sell.
+    const positions = [...(state.openPositions || []), ...(state.closedPositions || [])];
+    for (const p of positions) {
+      if (p.symbol !== state.symbol) continue;
+      const ts = Math.floor(new Date(p.created_at).getTime() / 1000);
+      if (!Number.isFinite(ts)) continue;
+      add(ts, p.side === 'long' ? 'buy' : 'sell', p.entry_price);
+    }
+    markers.sort((a, b) => a.time - b.time);
+    const trimmed = markers.slice(-100); // newest 100 dots at most
+    const key = JSON.stringify(trimmed);
     if (key !== lastMarkerKey) {
       lastMarkerKey = key;
-      candleSeries.setMarkers(markers);
+      candleSeries.setMarkers(trimmed);
     }
   }
 
@@ -1322,12 +1351,14 @@
     try {
       const data = await api('/api/futures/positions');
       state.openPositions = data.open || [];
+      state.closedPositions = data.closed || [];
       // Mark-to-market value of the open positions, for the Total balance
       // (header + Home): locked margin + unrealized PnL at the live mark.
       state.openValue = (data.open || []).reduce(
         (s, p) => s + Number(p.margin || 0) + Number(p.unrealized_pnl || 0), 0);
       renderBalances();
       refreshPositionOverlay();
+      refreshTradeMarkers(); // a new position's entry B/S appears at once
       // Live positions as aligned cards (one card per position, numbers
       // in a fixed 3-column grid): an 8-column table never fits a phone
       // screen, so Pair/Side were cut off the left edge. Closed
@@ -1383,7 +1414,9 @@
 
   async function refreshTrades() {
     try {
-      const data = await api(`/api/trades?symbol=${state.symbol}&limit=20`);
+      // Markers use up to 100 fills (entries + exits); the history table
+      // below still shows only the newest 20 rows.
+      const data = await api(`/api/trades?symbol=${state.symbol}&limit=100`);
       state.recentTrades = data.trades || [];
       refreshTradeMarkers();
       const el = document.getElementById('trade-history-body');
@@ -1391,7 +1424,7 @@
         el.innerHTML = `<tr><td colspan="6" class="empty">No trades yet</td></tr>`;
         return;
       }
-      el.innerHTML = data.trades.map((t) => {
+      el.innerHTML = data.trades.slice(0, 20).map((t) => {
         // PnL is only stored for futures closes / liquidations (the
         // position's realized PnL, net of the close fee). Spot fills have
         // no PnL — show a dash instead of a misleading zero.
