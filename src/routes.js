@@ -491,6 +491,7 @@ function createRouter(store, prices) {
       uid, symbol, side, leverage,
       qty: qty.toString(), entry_price: entry.toString(),
       margin: margin.toString(), liquidation_price: position.liquidation_price,
+      tp_price: prot.tp, sl_price: prot.sl,
       balance_pct: pctOf(margin, before.USDT), balance_asset: 'USDT',
     });
     res.json({ position, balances: await store.getBalances(uid) });
@@ -524,7 +525,8 @@ function createRouter(store, prices) {
       uid, symbol: position.symbol, side: position.side,
       leverage: position.leverage, qty: position.qty,
       entry_price: position.entry_price, close_price: D(mark).toString(),
-      realized_pnl: s.realized.toString(),
+      realized_pnl: s.realized.toString(), fee: s.fee.toString(), margin: position.margin,
+      reason: 'manual',
     });
     res.json({ position: done.position, realized_pnl: s.realized.toString(), fee: s.fee.toString(), balances: await store.getBalances(uid) });
   }));
