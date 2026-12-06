@@ -105,6 +105,25 @@ function createRouter(store, prices) {
     return id;
   }
 
+  // Frozen accounts (set by an admin) may not open positions or place orders.
+  // Closing positions and cancelling orders stay allowed on purpose: a freeze
+  // must never trap a user inside a risky trade. Cached for a few seconds.
+  const frozenCache = new Map(); // uid -> { v, exp }
+  async function isFrozen(uid) {
+    const hit = frozenCache.get(uid);
+    if (hit && hit.exp > Date.now()) return hit.v;
+    const acc = await store.getAccount(uid);
+    const v = !!(acc && acc.frozen);
+    if (frozenCache.size > 5000) frozenCache.clear();
+    frozenCache.set(uid, { v, exp: Date.now() + 5000 });
+    return v;
+  }
+  async function rejectIfFrozen(id, res) {
+    if (!(await isFrozen(id.uid))) return false;
+    res.status(403).json({ error: 'Your account is frozen. Closing positions and cancelling orders still work — contact support to trade again.' });
+    return true;
+  }
+
   // Admin-only: Telegram auth is mandatory (no legacy-UID admin), and the
   // Telegram id must be listed in TELEGRAM_ADMIN_IDS.
   function requireAdmin(req, res) {
@@ -173,6 +192,25 @@ function createRouter(store, prices) {
       out.tp = tp ? tp.toString() : null;
       out.sl = sl ? sl.toString() : null;
     } catch (e) { return { error: e.message }; }
+    return out;
+  }
+
+  // Funds reserved by a user's open limit orders, by asset. They left the
+  // spendable balance when the order was placed but still belong to the user,
+  // so every "total value" must count them (otherwise placing a limit order
+  // would make the total drop and cancelling it make it jump back).
+  async function lockedByAsset(uid) {
+    const out = {};
+    for (const o of await store.getOpenSpotOrders(uid)) {
+      if (!o.locked_asset || !o.locked_amount) continue;
+      out[o.locked_asset] = D(out[o.locked_asset] || 0).plus(o.locked_amount).toString();
+    }
+    return out;
+  }
+
+  function sumAssets(a, b) {
+    const out = { ...a };
+    for (const [k, v] of Object.entries(b || {})) out[k] = D(out[k] || 0).plus(v).toString();
     return out;
   }
 
@@ -292,11 +330,14 @@ function createRouter(store, prices) {
     if (!id) return;
     const account = await store.ensureAccount(id.uid);
     const balances = await store.getBalances(id.uid);
+    const locked = await lockedByAsset(id.uid);
     res.json({
       uid: account.uid,
       created_at: account.created_at,
       balances,
+      locked,
       is_admin: id.isAdmin,
+      frozen: !!account.frozen,
       tg_user: id.tgUser ? { id: id.tgUser.id, username: id.tgUser.username || null, first_name: id.tgUser.first_name || null } : null,
     });
   }));
@@ -312,6 +353,7 @@ function createRouter(store, prices) {
   router.post('/spot/order', asyncHandler(async (req, res) => {
     const id = requireIdentity(req, res, 'trade');
     if (!id) return;
+    if (await rejectIfFrozen(id, res)) return;
     const uid = id.uid;
     const { symbol, side, type } = req.body || {};
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
@@ -426,6 +468,7 @@ function createRouter(store, prices) {
   router.post('/futures/open', asyncHandler(async (req, res) => {
     const id = requireIdentity(req, res, 'trade');
     if (!id) return;
+    if (await rejectIfFrozen(id, res)) return;
     const uid = id.uid;
     const { symbol, side } = req.body || {};
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
@@ -567,10 +610,10 @@ function createRouter(store, prices) {
     if (!id) return;
     const range = RANGES[req.query.range] ? req.query.range : '1d';
     await store.ensureAccount(id.uid);
-    const [balances, open] = await Promise.all([store.getBalances(id.uid), store.getOpenPositions(id.uid)]);
+    const [balances, open, locked] = await Promise.all([store.getBalances(id.uid), store.getOpenPositions(id.uid), lockedByAsset(id.uid)]);
     let value = D(0);
     let complete = true;
-    for (const [asset, amount] of Object.entries(balances)) {
+    for (const [asset, amount] of Object.entries(sumAssets(balances, locked))) {
       if (asset === 'USDT') { value = value.plus(amount); continue; }
       const px = prices.getPrice(asset + 'USDT');
       if (!px) { complete = false; continue; }
@@ -635,6 +678,8 @@ function createRouter(store, prices) {
     });
   }));
 
+  // Credit OR debit a balance (direction: 'credit' | 'debit'), with an
+  // optional note that is stored in the audit log.
   router.post('/admin/credit', asyncHandler(async (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
@@ -642,38 +687,159 @@ function createRouter(store, prices) {
     if (!/^tg:\d{1,15}$/.test(uid)) return res.status(400).json({ error: 'uid must be a numeric Telegram id' });
     const { asset } = req.body;
     if (!ASSETS.includes(asset)) return res.status(400).json({ error: 'invalid asset' });
+    const direction = req.body.direction === 'debit' ? 'debit' : 'credit';
     const amount = parseAmount(req.body.amount, 'amount');
     if (!amount) return res.status(400).json({ error: 'amount must be a positive number' });
     if (amount.gt(ADMIN_CREDIT_MAX[asset])) {
-      return res.status(400).json({ error: `Max ${ADMIN_CREDIT_MAX[asset].toString()} ${asset} per credit` });
+      return res.status(400).json({ error: `Max ${ADMIN_CREDIT_MAX[asset].toString()} ${asset} per ${direction}` });
     }
-    const balance = await store.adminCredit(uid, asset, amount.toString(), admin.uid);
-    // adminCredit records the audit itself (same transaction in store-pg),
-    // so there is no separate audit call that could fail after the money moved.
-    console.log(`[admin] ${admin.uid} credited ${amount} ${asset} to ${uid}`);
-    res.json({ uid, asset, balance, balances: await store.getBalances(uid) });
+    const note = req.body.note ? String(req.body.note).slice(0, 200) : null;
+    let balance;
+    try {
+      balance = await store.adminCredit(uid, asset, (direction === 'debit' ? amount.neg() : amount).toString(), admin.uid, note);
+    } catch (err) {
+      if (err && err.code === 'INSUFFICIENT') return res.status(400).json({ error: `User has less than ${amount} ${asset}` });
+      throw err;
+    }
+    console.log(`[admin] ${admin.uid} ${direction}ed ${amount} ${asset} ${direction === 'debit' ? 'from' : 'to'} ${uid}`);
+    res.json({ uid, asset, direction, balance, balances: await store.getBalances(uid) });
   }));
 
-  // All users, with balances and activity counts (newest first). One query.
+  // Users table: search (?q= id / @username / name), sort, page.
+  const SORTS = {
+    newest: (a, b) => (a.created_at < b.created_at ? 1 : -1),
+    equity: (a, b) => b.equity - a.equity,
+    usdt: (a, b) => b.usdt - a.usdt,
+    trades: (a, b) => b.trades - a.trades,
+    active: (a, b) => String(b.last_trade_at || '').localeCompare(String(a.last_trade_at || '')),
+  };
   router.get('/admin/users', asyncHandler(async (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
-    const rows = await store.listUsersSummary(500);
+    const rows = await store.listUsersSummary(2000);
+    const q = String(req.query.q || '').trim().toLowerCase().replace(/^@/, '').slice(0, 64);
+    const sort = SORTS[req.query.sort] ? req.query.sort : 'newest';
+    const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 50, 1), 200);
+    const offset = Math.max(Math.floor(Number(req.query.offset)) || 0, 0);
+    let users = rows.map((u) => {
+      const profile = tradeEvents.getProfile(u.uid);
+      let equity = D(u.locked_margin || 0);
+      for (const [asset, amt] of Object.entries(sumAssets(u.balances || {}, u.locked_orders || {}))) {
+        const px = asset === 'USDT' ? D(1) : D(prices.getPrice(asset + 'USDT') || 0);
+        equity = equity.plus(D(amt).mul(px));
+      }
+      return {
+        uid: u.uid, created_at: u.created_at, telegram_id: tgIdOf(u.uid), telegram: profile,
+        frozen: !!u.frozen, balances: u.balances, open_positions: u.open_positions, trades: u.trades,
+        last_trade_at: u.last_trade_at || null,
+        usdt: Number(u.balances.USDT || 0), equity: Number(equity.toDecimalPlaces(2).toString()),
+      };
+    });
+    if (q) {
+      users = users.filter((u) => String(u.telegram_id || u.uid).includes(q)
+        || (u.telegram && ((u.telegram.username || '').toLowerCase().includes(q) || (u.telegram.first_name || '').toLowerCase().includes(q))));
+    }
+    users.sort(SORTS[sort]);
+    res.json({ total: users.length, users: users.slice(offset, offset + limit) });
+  }));
+
+  // Everything about one user in one call (the admin "user card").
+  router.get('/admin/user', asyncHandler(async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const uid = normalizeTargetUid(req.query.uid);
+    if (!/^tg:\d{1,15}$/.test(uid)) return res.status(400).json({ error: 'uid must be a numeric Telegram id' });
+    const account = await store.getAccount(uid);
+    if (!account) return res.status(404).json({ error: 'account not found' });
+    const [balances, openPos, openOrders, trades, ledger, closed] = await Promise.all([
+      store.getBalances(uid), store.getOpenPositions(uid), store.getOpenSpotOrders(uid),
+      store.getTrades(uid, undefined, 30), store.getLedger(uid, 40), store.getClosedPositions(uid, 20),
+    ]);
+    let equity = D(0);
+    for (const [asset, amt] of Object.entries(sumAssets(balances, await lockedByAsset(uid)))) equity = equity.plus(D(amt).mul(asset === 'USDT' ? 1 : (prices.getPrice(asset + 'USDT') || 0)));
+    const positions = openPos.map((p) => {
+      const mark = prices.getPrice(p.symbol);
+      const pnl = mark ? unrealizedPnl(p, mark) : null;
+      if (pnl) equity = equity.plus(D(p.margin)).plus(pnl); else equity = equity.plus(D(p.margin));
+      return { ...p, mark_price: mark, unrealized_pnl: pnl ? pnl.toString() : null };
+    });
+    const realized = closed.reduce((s, p) => s.plus(p.realized_pnl || 0), D(0));
     res.json({
-      users: rows.map((u) => ({
-        uid: u.uid, created_at: u.created_at,
-        telegram_id: tgIdOf(u.uid),
-        telegram: tradeEvents.getProfile(u.uid),
-        balances: u.balances, open_positions: u.open_positions, trades: u.trades,
-      })),
+      uid, telegram_id: tgIdOf(uid), telegram: tradeEvents.getProfile(uid),
+      created_at: account.created_at, frozen: !!account.frozen, frozen_reason: account.frozen_reason || null,
+      balances, equity: equity.toDecimalPlaces(2).toString(), realized_pnl_recent: realized.toString(),
+      positions, orders: openOrders, trades, ledger, closed,
     });
   }));
 
-  // Totals for the admin dashboard (aggregated in the database).
+  router.post('/admin/freeze', asyncHandler(async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const uid = normalizeTargetUid(req.body && req.body.uid);
+    if (!/^tg:\d{1,15}$/.test(uid)) return res.status(400).json({ error: 'uid must be a numeric Telegram id' });
+    if (uid === admin.uid) return res.status(400).json({ error: 'You cannot freeze your own account' });
+    const frozen = !!req.body.frozen;
+    const reason = req.body.reason ? String(req.body.reason).slice(0, 200) : null;
+    const r = await store.setFrozen(uid, frozen, reason, admin.uid);
+    if (!r) return res.status(404).json({ error: 'account not found' });
+    frozenCache.delete(uid);
+    res.json(r);
+  }));
+
+  // Force-close any open position at the current mark (e.g. a runaway
+  // position or a frozen account). Same exactly-once settlement as users.
+  router.post('/admin/position/close', asyncHandler(async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const positionId = Number(req.body && req.body.positionId);
+    if (!Number.isInteger(positionId) || positionId < 1) return res.status(400).json({ error: 'positionId required' });
+    const position = await store.getPosition(positionId);
+    if (!position) return res.status(404).json({ error: 'position not found' });
+    if (position.status !== 'open') return res.status(400).json({ error: `position is ${position.status}` });
+    const mark = await markOf(position.symbol);
+    if (!mark) return res.status(503).json({ error: 'Price unavailable, try again in a moment' });
+    const s = engine.settlement(position, mark);
+    const done = await store.settlePosition(position.id, {
+      status: 'closed', reason: 'admin', credit: s.credit.toString(), realized: s.realized.toString(),
+      trade: engine.closingTrade(position, mark, s),
+    });
+    if (!done) return res.status(400).json({ error: 'position is no longer open' });
+    await store.audit(admin.uid, 'force_close', { uid: position.uid, positionId, symbol: position.symbol, price: D(mark).toString(), realized: s.realized.toString() });
+    tradeEvents.push('futures_close', {
+      uid: position.uid, symbol: position.symbol, side: position.side, leverage: position.leverage, qty: position.qty,
+      entry_price: position.entry_price, close_price: D(mark).toString(), realized_pnl: s.realized.toString(),
+      fee: s.fee.toString(), margin: position.margin, reason: 'admin',
+    });
+    res.json({ position: done.position, realized_pnl: s.realized.toString() });
+  }));
+
+  router.post('/admin/order/cancel', asyncHandler(async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const orderId = Number(req.body && req.body.orderId);
+    if (!Number.isInteger(orderId) || orderId < 1) return res.status(400).json({ error: 'orderId required' });
+    const order = await store.getSpotOrder(orderId);
+    if (!order) return res.status(404).json({ error: 'order not found' });
+    const cancelled = await store.cancelSpotOrder(order.uid, orderId);
+    if (!cancelled) return res.status(400).json({ error: `order is ${order.status}` });
+    await store.audit(admin.uid, 'cancel_order', { uid: order.uid, orderId, symbol: order.symbol });
+    res.json({ order: cancelled });
+  }));
+
+  router.get('/admin/audit', asyncHandler(async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 60, 1), 300);
+    res.json({ entries: await store.auditLog(limit) });
+  }));
+
+  // Totals + feed health for the admin dashboard.
   router.get('/admin/overview', asyncHandler(async (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
-    res.json(await store.overview());
+    let db = true;
+    try { await store.ping(); } catch { db = false; }
+    res.json({ ...(await store.overview()), health: { db, prices: prices.status ? prices.status() : {} } });
   }));
 
   // All open positions across users, with live mark price and unrealized
