@@ -72,7 +72,7 @@ function createPgStore(databaseUrl) {
     },
 
     async getAccount(uid) {
-      const { rows } = await pool.query('SELECT uid, created_at FROM accounts WHERE uid = $1', [uid]);
+      const { rows } = await pool.query('SELECT uid, created_at, frozen, frozen_reason FROM accounts WHERE uid = $1', [uid]);
       return rows[0] || null;
     },
 
@@ -192,25 +192,46 @@ function createPgStore(databaseUrl) {
       });
     },
 
-    async adminCredit(uid, asset, amount, actor) {
+    // Signed admin adjustment (negative = debit). Money, ledger row and audit
+    // row commit together or not at all; a debit below zero throws INSUFFICIENT.
+    async adminCredit(uid, asset, amount, actor, note) {
       return withTx(async (c) => {
         await c.query('INSERT INTO accounts (uid) VALUES ($1) ON CONFLICT (uid) DO NOTHING', [uid]);
-        const balance = await adjustTx(c, uid, asset, D(amount), 'admin_credit', actor || null);
-        // Audit in the SAME transaction: money and audit commit together,
-        // so a failed audit can no longer 500 after the money already moved.
+        const neg = D(amount).isNegative();
+        const balance = await adjustTx(c, uid, asset, D(amount), neg ? 'admin_debit' : 'admin_credit', actor || null);
         await c.query('INSERT INTO admin_audit (actor, action, detail) VALUES ($1,$2,$3)',
-          [actor, 'credit', JSON.stringify({ uid, asset, amount: D(amount).toString(), balance })]);
+          [actor, neg ? 'debit' : 'credit', JSON.stringify({ uid, asset, amount: D(amount).abs().toString(), balance, note: note || null })]);
         return balance;
       });
     },
 
-    // One query instead of 3 per user (was an N+1 in the admin panel).
-    async listUsersSummary(limit = 500) {
+    async setFrozen(uid, frozen, reason, actor) {
+      return withTx(async (c) => {
+        const { rows } = await c.query(
+          'UPDATE accounts SET frozen = $2, frozen_reason = $3 WHERE uid = $1 RETURNING uid, frozen, frozen_reason',
+          [uid, !!frozen, frozen ? (reason || null) : null]);
+        if (!rows.length) return null;
+        await c.query('INSERT INTO admin_audit (actor, action, detail) VALUES ($1,$2,$3)',
+          [actor, frozen ? 'freeze' : 'unfreeze', JSON.stringify({ uid, reason: reason || null })]);
+        return rows[0];
+      });
+    },
+
+    async auditLog(limit = 100) {
+      const { rows } = await pool.query('SELECT id, actor, action, detail, created_at FROM admin_audit ORDER BY id DESC LIMIT $1', [limit]);
+      return rows;
+    },
+
+    // One query for the whole table (no N+1).
+    async listUsersSummary(limit = 2000) {
       const { rows } = await pool.query(
-        `SELECT a.uid, a.created_at,
+        `SELECT a.uid, a.created_at, a.frozen,
                 COALESCE((SELECT json_object_agg(b.asset, b.amount::text) FROM balances b WHERE b.uid = a.uid), '{}'::json) AS balances,
                 (SELECT COUNT(*)::int FROM futures_positions p WHERE p.uid = a.uid AND p.status = 'open') AS open_positions,
-                (SELECT COUNT(*)::int FROM trades t WHERE t.uid = a.uid) AS trades
+                (SELECT COALESCE(SUM(p.margin),0)::text FROM futures_positions p WHERE p.uid = a.uid AND p.status = 'open') AS locked_margin,
+                COALESCE((SELECT json_object_agg(l.asset, l.amt) FROM (SELECT o.locked_asset AS asset, SUM(o.locked_amount)::text AS amt FROM spot_orders o WHERE o.uid = a.uid AND o.status = 'open' AND o.locked_asset IS NOT NULL GROUP BY o.locked_asset) l), '{}'::json) AS locked_orders,
+                (SELECT COUNT(*)::int FROM trades t WHERE t.uid = a.uid) AS trades,
+                (SELECT MAX(t.created_at) FROM trades t WHERE t.uid = a.uid) AS last_trade_at
          FROM accounts a ORDER BY a.created_at DESC LIMIT $1`, [limit]);
       return rows;
     },
@@ -218,12 +239,22 @@ function createPgStore(databaseUrl) {
     async overview() {
       const { rows } = await pool.query(
         `SELECT (SELECT COUNT(*)::int FROM accounts) AS users,
+                (SELECT COUNT(*)::int FROM accounts WHERE created_at > now() - interval '24 hours') AS new_users_24h,
+                (SELECT COUNT(*)::int FROM accounts WHERE created_at > now() - interval '7 days') AS new_users_7d,
+                (SELECT COUNT(*)::int FROM accounts WHERE frozen) AS frozen_users,
+                (SELECT COUNT(DISTINCT uid)::int FROM trades WHERE created_at > now() - interval '24 hours') AS active_users_24h,
                 (SELECT COALESCE(SUM(amount),0)::text FROM balances WHERE asset = 'USDT') AS total_usdt_balances,
                 (SELECT COUNT(*)::int FROM futures_positions WHERE status = 'open') AS open_positions,
-                (SELECT COUNT(*)::int FROM trades) AS total_trades`);
+                (SELECT COALESCE(SUM(qty * entry_price),0)::text FROM futures_positions WHERE status = 'open') AS open_notional,
+                (SELECT COALESCE(SUM(margin),0)::text FROM futures_positions WHERE status = 'open') AS locked_margin,
+                (SELECT COUNT(*)::int FROM spot_orders WHERE status = 'open') AS open_orders,
+                (SELECT COUNT(*)::int FROM trades) AS total_trades,
+                (SELECT COUNT(*)::int FROM trades WHERE created_at > now() - interval '24 hours') AS trades_24h,
+                (SELECT COALESCE(SUM(total),0)::text FROM trades WHERE created_at > now() - interval '24 hours') AS volume_24h,
+                (SELECT COALESCE(SUM(fee),0)::text FROM trades WHERE created_at > now() - interval '24 hours') AS fees_24h,
+                (SELECT COUNT(*)::int FROM futures_positions WHERE status = 'liquidated' AND closed_at > now() - interval '24 hours') AS liquidations_24h`);
       return rows[0];
     },
-
 
     async setProtection(uid, id, tp, sl) {
       const { rows } = await pool.query(
