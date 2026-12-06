@@ -1055,6 +1055,27 @@
   }
 
   // ---------- chart fullscreen ----------
+  // Telegram's WebView mishandles the browser Fullscreen API: the request
+  // can leave the page broken (chart fine, everything below it blank to
+  // the bottom of the page) even though it never visibly enters
+  // fullscreen. Inside Telegram, skip the API entirely and use the in-app
+  // fallback overlay, which is fully under our control.
+  function inTelegram() {
+    try { return !!(window.Telegram && window.Telegram.WebApp); } catch { return false; }
+  }
+  // Heal a stale paint after leaving fullscreen: the Telegram WebView can
+  // keep showing blank space below the chart even though the DOM is intact
+  // (scrolling does not repaint it). Forcing the view through a display
+  // toggle rebuilds layout + paint; then re-fit the chart.
+  function healAfterFullscreen() {
+    const view = document.getElementById('trade-view');
+    if (view && !view.classList.contains('hidden')) {
+      view.style.display = 'none';
+      void view.offsetHeight; // force a synchronous reflow
+      view.style.display = '';
+    }
+    chartWatchdog();
+  }
   function toggleFullscreen() {
     const panel = document.querySelector('.chart-panel');
     if (!panel) return;
@@ -1064,18 +1085,28 @@
     }
     if (panel.classList.contains('fs-fallback')) {
       panel.classList.remove('fs-fallback');
+      healAfterFullscreen();
       return;
     }
-    if (panel.requestFullscreen) {
-      panel.requestFullscreen().catch(() => panel.classList.add('fs-fallback'));
-    } else {
+    if (inTelegram() || !panel.requestFullscreen) {
+      // Telegram (or no Fullscreen API): in-app overlay only.
       panel.classList.add('fs-fallback');
+      requestAnimationFrame(() => chartWatchdog());
+      return;
     }
+    panel.requestFullscreen().catch(() => panel.classList.add('fs-fallback'));
   }
   function exitFullscreen() {
     const panel = document.querySelector('.chart-panel');
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (document.fullscreenElement) {
+      // Real fullscreen: the fullscreenchange event heals on exit (healing
+      // synchronously here would hide the panel's own ancestor mid-exit).
+      document.exitFullscreen().catch(() => {});
+      if (panel) panel.classList.remove('fs-fallback');
+      return;
+    }
     if (panel) panel.classList.remove('fs-fallback');
+    healAfterFullscreen();
   }
 
   // ---------- spot form ----------
@@ -1599,8 +1630,10 @@
     setInterval(chartWatchdog, 3000);
     // Entering/exiting fullscreen resizes #chart: re-fit the chart to the
     // new size (the ResizeObserver covers it too; this is the belt to its
-    // braces, and it also repaints a series that ended up empty).
+    // braces, and it also repaints a series that ended up empty). On exit,
+    // also heal a stale paint (see healAfterFullscreen).
     document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement) healAfterFullscreen();
       chartWatchdog();
       if (chart && candleSeries && state.klines.length && !seriesHasData()) {
         paintKlines();
@@ -1618,7 +1651,12 @@
   document.addEventListener('DOMContentLoaded', () => {
     const tradeView = {
       el: document.getElementById('trade-view'),
-      enter({ name }) { ensureChart(); setMode(name); },
+      enter({ name }) {
+        // Never carry a stuck fullscreen overlay into a fresh view open.
+        const panel = document.querySelector('.chart-panel');
+        if (panel) panel.classList.remove('fs-fallback');
+        ensureChart(); setMode(name);
+      },
       mode(name) { setMode(name); },
       leave() {},
     };
