@@ -1,8 +1,19 @@
-// Server-side price feed: polls Binance public REST ticker for the 5 pairs.
-// No API keys. Used for market-order execution, limit-order matching,
-// futures PnL and automatic liquidation. Falls back to Binance's public
-// data mirror if the main host is unreachable.
-const SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT'];
+// Server-side price feed.
+// Crypto: polls Binance public REST ticker (no API keys). Falls back to
+// Binance's public data mirror if the main host is unreachable.
+// Commodities (gold, silver, oil): Yahoo Finance chart API (GC=F, SI=F,
+// CL=F) — Binance lists no gold/silver/oil. Quoted in USD; the app
+// treats 1 USD = 1 USDT, so the engine, balances and fees all stay in
+// USDT. Used for market-order execution, limit-order matching, futures
+// PnL and automatic liquidation. Falls back to the last fresh quote.
+const yahoo = require('./yahoo');
+
+const CRYPTO_SYMBOLS = [
+  'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT',
+  'TONUSDT', 'NOTUSDT', 'DOGEUSDT', 'TRXUSDT', 'ADAUSDT', 'LINKUSDT',
+  'AVAXUSDT', 'XLMUSDT', 'SUIUSDT', 'LTCUSDT', 'DOTUSDT',
+];
+const SYMBOLS = [...CRYPTO_SYMBOLS, ...yahoo.COMMODITY_SYMBOLS];
 const HOSTS = ['https://api.binance.com', 'https://data-api.binance.vision'];
 
 const cache = {}; // symbol -> { price: string, ts: number }
@@ -37,7 +48,19 @@ function isFresh() {
   return SYMBOLS.every((s) => getPrice(s) !== null);
 }
 
+async function fetchCommodityOnce(symbol) {
+  try {
+    const q = await yahoo.getQuote(symbol);
+    if (q && q.lastPrice) {
+      cache[symbol] = { price: String(q.lastPrice), ts: Date.now() };
+      return cache[symbol].price;
+    }
+  } catch { /* fall through to the stale quote */ }
+  return getPrice(symbol);
+}
+
 async function fetchOnce(symbol) {
+  if (yahoo.isCommodity(symbol)) return fetchCommodityOnce(symbol);
   for (const host of HOSTS) {
     try {
       const res = await fetch(`${host}/api/v3/ticker/price?symbol=${symbol}`, { signal: AbortSignal.timeout(5000) });
@@ -55,7 +78,8 @@ async function fetchOnce(symbol) {
 }
 
 async function refresh() {
-  const query = `symbols=${encodeURIComponent(JSON.stringify(SYMBOLS))}`;
+  let ok = false;
+  const query = `symbols=${encodeURIComponent(JSON.stringify(CRYPTO_SYMBOLS))}`;
   for (const host of HOSTS) {
     try {
       const res = await fetch(`${host}/api/v3/ticker/price?${query}`, { signal: AbortSignal.timeout(5000) });
@@ -65,13 +89,23 @@ async function refresh() {
         for (const row of data) {
           if (row.symbol && row.price) cache[row.symbol] = { price: String(row.price), ts: Date.now() };
         }
-        return true;
+        ok = true;
+        break;
       }
     } catch (err) {
       // try next host
     }
   }
-  return false;
+  // Commodities come from Yahoo, in parallel (one small chart fetch each).
+  const quotes = await Promise.all(yahoo.COMMODITY_SYMBOLS.map((s) => yahoo.getQuote(s).catch(() => null)));
+  for (let i = 0; i < yahoo.COMMODITY_SYMBOLS.length; i++) {
+    const q = quotes[i];
+    if (q && q.lastPrice) {
+      cache[yahoo.COMMODITY_SYMBOLS[i]] = { price: String(q.lastPrice), ts: Date.now() };
+      ok = true;
+    }
+  }
+  return ok;
 }
 
 // The server's engine loop calls refresh() itself (one poll per tick);
@@ -80,4 +114,7 @@ function start() {
   return refresh();
 }
 
-module.exports = { SYMBOLS, HOSTS, getPrice, getAll, fetchOnce, refresh, start, isFresh, status, _cache: cache };
+module.exports = {
+  SYMBOLS, CRYPTO_SYMBOLS, COMMODITY_SYMBOLS: yahoo.COMMODITY_SYMBOLS,
+  isCommodity: yahoo.isCommodity, HOSTS, getPrice, getAll, fetchOnce, refresh, start, isFresh, status, _cache: cache,
+};
