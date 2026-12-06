@@ -17,6 +17,7 @@
     lastPrice: null,
     ticker24: {}, // symbol -> 24h change %
     ticker24Full: {}, // symbol -> { high, low, quoteVolume }
+    ticker24Price: {}, // symbol -> last price (from /market/ticker24)
     locked: {}, // funds reserved by open limit orders, by asset
     balances: {},
     serverPrices: {},
@@ -981,6 +982,7 @@
       for (const row of rows) {
         const change = Number(row.priceChangePercent);
         state.ticker24[row.symbol] = change;
+        state.ticker24Price[row.symbol] = row.lastPrice;
         state.ticker24Full[row.symbol] = { high: row.highPrice, low: row.lowPrice, quoteVolume: row.quoteVolume };
         const card = document.querySelector(`.pair-card[data-symbol="${row.symbol}"]`);
         if (!card) continue;
@@ -993,6 +995,7 @@
         }
       }
       renderPairHeader();
+      renderPairList(); // refresh the picker rows if it is open
     } catch { /* non-critical */ }
   }
 
@@ -1009,6 +1012,61 @@
     pollMarket();
     refreshOrders();
     refreshTrades();
+  }
+
+  // ---------- pair picker (Spot / Futures pair selector) ----------
+  // With 19 pairs the horizontal strip is not enough: tapping the pair
+  // name in the header opens a searchable list (like other exchanges),
+  // grouped Crypto / Commodities, with live price + 24h change.
+  const PAIR_NAMES = { XAU: 'Gold', XAG: 'Silver', WTI: 'Oil', TON: 'Toncoin', NOT: 'Notcoin' };
+  let pairPickerEl = null;
+  function pairDisplayName(sym) {
+    const base = BASE_OF[sym];
+    return PAIR_NAMES[base] || base;
+  }
+  function openPairPicker() {
+    if (pairPickerEl) { renderPairList(); return; }
+    const sheet = document.createElement('div');
+    sheet.className = 'asheet';
+    sheet.id = 'pair-picker';
+    sheet.innerHTML = `<div class="asheet-back" data-close></div><div class="asheet-body" role="dialog" aria-modal="true"><div class="asheet-grab"></div><div class="sheet-head"><h2>Select pair</h2><button class="icon-x" type="button" data-close aria-label="Close">✕</button></div><input type="search" id="pair-search" placeholder="Search BTC, ETH, gold…" autocomplete="off"><div id="pair-list"></div></div>`;
+    document.body.appendChild(sheet);
+    document.body.classList.add('sheet-open');
+    pairPickerEl = sheet;
+    sheet.addEventListener('click', (e) => {
+      if (e.target.closest('[data-close]')) { closePairPicker(); return; }
+      const row = e.target.closest('[data-pair]');
+      if (row) { setSymbol(row.dataset.pair); closePairPicker(); }
+    });
+    sheet.querySelector('#pair-search').addEventListener('input', () => renderPairList());
+    renderPairList();
+    refreshTabPrices();
+  }
+  function closePairPicker() {
+    if (!pairPickerEl) return;
+    pairPickerEl.remove();
+    pairPickerEl = null;
+    document.body.classList.remove('sheet-open');
+  }
+  function renderPairList() {
+    if (!pairPickerEl) return;
+    const q = (pairPickerEl.querySelector('#pair-search').value || '').trim().toLowerCase();
+    const list = pairPickerEl.querySelector('#pair-list');
+    const groups = [['Crypto', SYMBOLS.filter((s) => !COMMODITY_SYMBOLS.includes(s))], ['Commodities', SYMBOLS.filter((s) => COMMODITY_SYMBOLS.includes(s))]];
+    let html = '';
+    for (const [label, syms] of groups) {
+      const rows = syms.filter((s) => {
+        if (!q) return true;
+        const base = BASE_OF[s].toLowerCase();
+        return s.toLowerCase().includes(q) || base.includes(q) || pairDisplayName(s).toLowerCase().includes(q);
+      }).map((s) => {
+        const px = state.serverPrices[s] || state.ticker24Price[s];
+        const chg = state.ticker24[s];
+        return `<button type="button" class="pair-row${s === state.symbol ? ' active' : ''}" data-pair="${s}"><img class="coin-icon" src="/img/${BASE_OF[s].toLowerCase()}.svg" alt=""><span class="pair-row-name">${pairDisplayName(s)} <b>${BASE_OF[s]}/USDT</b></span><span class="pair-row-px">${px ? fmtPrice(s, px) : '—'}</span><span class="pair-row-chg ${chg === undefined || chg === null ? '' : (chg >= 0 ? 'num-up' : 'num-down')}">${chg === undefined || chg === null ? '—' : (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%'}</span></button>`;
+      }).join('');
+      if (rows) html += `<h4 class="pair-group">${label}</h4>${rows}`;
+    }
+    list.innerHTML = html || '<p class="pair-empty">No pair matches.</p>';
   }
 
   function setIntervalTf(interval) {
@@ -1067,6 +1125,16 @@
   // the bottom of the page) even though it never visibly enters
   // fullscreen. Inside Telegram, skip the API entirely and use the in-app
   // fallback overlay, which is fully under our control.
+  // ---------- chart fullscreen ----------
+  // Telegram's WebView mishandles the browser Fullscreen API, and a
+  // `position: fixed` panel nested inside the trade view can end up
+  // contained by a transformed ancestor — then it scrolls with the page
+  // instead of covering the screen, the exit button sits above the
+  // viewport, and the bottom stays black. So fullscreen moves the panel
+  // out of the view entirely: it becomes a direct child of <body>, where
+  // `fixed` is truly viewport-relative. Exit puts it back exactly where
+  // it was (a placeholder comment marks the spot).
+  let fsPlaceholder = null;
   function inTelegram() {
     try { return !!(window.Telegram && window.Telegram.WebApp); } catch { return false; }
   }
@@ -1083,6 +1151,16 @@
     }
     chartWatchdog();
   }
+  function enterFullscreen() {
+    const panel = document.querySelector('.chart-panel');
+    if (!panel || panel.classList.contains('fs-fallback')) return;
+    fsPlaceholder = document.createComment('fs-placeholder');
+    panel.parentNode.insertBefore(fsPlaceholder, panel);
+    document.body.appendChild(panel);
+    panel.classList.add('fs-fallback');
+    document.body.classList.add('fs-open');
+    requestAnimationFrame(() => chartWatchdog());
+  }
   function toggleFullscreen() {
     const panel = document.querySelector('.chart-panel');
     if (!panel) return;
@@ -1091,17 +1169,15 @@
       return;
     }
     if (panel.classList.contains('fs-fallback')) {
-      panel.classList.remove('fs-fallback');
-      healAfterFullscreen();
+      exitFullscreen();
       return;
     }
     if (inTelegram() || !panel.requestFullscreen) {
       // Telegram (or no Fullscreen API): in-app overlay only.
-      panel.classList.add('fs-fallback');
-      requestAnimationFrame(() => chartWatchdog());
+      enterFullscreen();
       return;
     }
-    panel.requestFullscreen().catch(() => panel.classList.add('fs-fallback'));
+    panel.requestFullscreen().catch(() => enterFullscreen());
   }
   function exitFullscreen() {
     const panel = document.querySelector('.chart-panel');
@@ -1112,7 +1188,20 @@
       if (panel) panel.classList.remove('fs-fallback');
       return;
     }
-    if (panel) panel.classList.remove('fs-fallback');
+    if (!panel || !panel.classList.contains('fs-fallback')) return;
+    panel.classList.remove('fs-fallback');
+    document.body.classList.remove('fs-open');
+    if (fsPlaceholder && fsPlaceholder.parentNode) {
+      fsPlaceholder.parentNode.insertBefore(panel, fsPlaceholder);
+      fsPlaceholder.parentNode.removeChild(fsPlaceholder);
+      fsPlaceholder = null;
+    } else {
+      // No placeholder (the class was added by another path): put the
+      // panel back in the chart block, its normal home (it is the last
+      // child there, so appending restores its position).
+      const block = document.querySelector('.chart-block');
+      if (block) block.appendChild(panel);
+    }
     healAfterFullscreen();
   }
 
@@ -1563,6 +1652,9 @@
     document.getElementById('fut-base').textContent = BASE_OF[state.symbol];
 
     document.querySelectorAll('.pair-card').forEach((el) => el.addEventListener('click', () => setSymbol(el.dataset.symbol)));
+    // Tap the pair name in the header -> searchable pair picker.
+    const tbMain = document.querySelector('.tickerbar .tb-main');
+    if (tbMain) tbMain.addEventListener('click', () => openPairPicker());
     document.querySelectorAll('.tf-btn').forEach((el) => el.addEventListener('click', () => setIntervalTf(el.dataset.tf)));
     document.querySelectorAll('.tab-btn').forEach((el) => el.addEventListener('click', () => setBookTab(el.dataset.tab)));
     document.getElementById('ma-chip').addEventListener('click', () => setMaVisible(!state.showMA));
@@ -1659,9 +1751,10 @@
     const tradeView = {
       el: document.getElementById('trade-view'),
       enter({ name }) {
-        // Never carry a stuck fullscreen overlay into a fresh view open.
+        // Never carry a stuck fullscreen overlay into a fresh view open:
+        // exit properly so the panel moves back into the trade view.
         const panel = document.querySelector('.chart-panel');
-        if (panel) panel.classList.remove('fs-fallback');
+        if (panel && panel.classList.contains('fs-fallback')) exitFullscreen();
         ensureChart(); setMode(name);
       },
       mode(name) { setMode(name); },
