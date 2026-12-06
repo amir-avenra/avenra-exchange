@@ -16,37 +16,61 @@
     if (big) big.textContent = letter;
   }
 
-  // The Admin nav item must be permanently visible for the admin account:
-  // it is enabled from EVERY /api/account fetch (Home load, Profile load,
-  // and the Trade view's balance refresh), not from a single startup call
-  // that a slow first load can skip. enable() is idempotent, so calling
-  // it on every load is safe. The latch is also persisted on the device
-  // (see admin-panel.js): a reload shows the button at once, and it is
-  // cleared ONLY by a successful account response that is definitively
-  // non-admin — a failed fetch never clears it. The Wallet page links
-  // back here with ?view=admin; when that deep link is present the Admin
-  // panel opens once the account check confirms admin.
-  let openAdminOnLoad = false;
-  function checkAdmin(account) {
-    if (account && account.is_admin && window.AdminPanel) window.AdminPanel.enable();
-    else if (account && window.AdminPanel && window.AdminPanel.clearLatch) window.AdminPanel.clearLatch();
-    if (openAdminOnLoad) {
-      openAdminOnLoad = false;
-      if (account && account.is_admin && window.AdminPanel) window.AdminPanel.open();
+  // Time-of-day greeting + the user's name (never hard-coded).
+  function renderHello(account) {
+    const u = (account && account.tg_user) || {};
+    const h = new Date().getHours();
+    const greet = h < 5 ? 'Still up' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+    const g = el('hello-greet'); if (g) g.textContent = greet;
+    const n = el('hello-name'); if (n) n.textContent = u.first_name || (u.username ? '@' + u.username : 'Trader');
+  }
+
+  // What should this user do next? One sentence + one or two buttons.
+  // Order matters: the first rule that applies wins.
+  function renderNext(account, positions, total) {
+    const box = el('home-next');
+    if (!box) return;
+    const usdt = Number((account.balances || {}).USDT || 0);
+    const open = positions.open || [];
+    const unprotected = open.filter((p) => !p.tp_price && !p.sl_price);
+    const tgId = account.tg_user ? String(account.tg_user.id) : '';
+    let html = '';
+    if (account.frozen) {
+      html = `<b>Trading is paused on your account</b><p>You can still close positions and cancel orders. Contact support to trade again.</p>`;
+    } else if (total < 1 && !open.length) {
+      html = `<b>Your wallet is empty</b><p>Balances are credited by the admin. Send them your Telegram ID${tgId ? ' <code>' + esc(tgId) + '</code>' : ''}.</p>${tgId ? '<button class="next-btn" data-copy-id="' + esc(tgId) + '">Copy my ID</button>' : ''}`;
+    } else if (unprotected.length) {
+      html = `<b>${unprotected.length === 1 ? 'One position has' : unprotected.length + ' positions have'} no stop-loss</b><p>A stop-loss closes the trade for you before a loss gets bigger.</p><button class="next-btn" data-go-route="futures">Review positions</button>`;
+    } else if (usdt >= 1 && !(positions.closed || []).length && !open.length) {
+      html = `<b>Ready for a first trade?</b><p>Start with Spot (no leverage) to get a feel for the market.</p><button class="next-btn" data-go-route="spot">Open Spot</button>`;
     }
+    box.classList.toggle('hidden', !html);
+    box.innerHTML = html;
+  }
+
+  // BTC mood chip: how the market feels today, from the 24h change.
+  function renderMood(chg) {
+    const m = el('home-mood');
+    if (!m || chg == null) return;
+    const label = chg >= 3 ? 'Surging' : chg >= 0.5 ? 'Bullish' : chg > -0.5 ? 'Calm' : chg > -3 ? 'Bearish' : 'Selling off';
+    m.className = 'mood ' + (chg >= 0.5 ? 'up' : chg <= -0.5 ? 'down' : 'flat');
+    m.querySelector('b').textContent = `BTC ${label} ${chg >= 0 ? '+' : ''}${chg.toFixed(1)}%`;
   }
 
   async function loadHome() {
     try {
       const [account, pricesData, positions] = await Promise.all([
-        api('/api/account'),
+        window.App.Session.get(),
         api('/api/prices'),
         api('/api/futures/positions'),
       ]);
       renderIdentity(account);
-      checkAdmin(account);
+      renderHello(account);
       const prices = pricesData.prices || {};
       let total = Number((account.balances || {}).USDT || 0);
+      for (const [asset, amount] of Object.entries(account.locked || {})) {
+        total += asset === 'USDT' ? Number(amount) : Number(amount) * Number(prices[asset + 'USDT'] || 0); // funds reserved by limit orders
+      }
       for (const [asset, amount] of Object.entries(account.balances || {})) {
         if (asset === 'USDT') continue;
         const p = Number(prices[asset + 'USDT'] || 0);
@@ -60,9 +84,11 @@
         total += Number(p.margin || 0) + Number(p.unrealized_pnl || 0);
       }
       el('home-total-value').textContent = fmtUsd(total);
+      el('home-total-value').classList.remove('skel');
+      renderNext(account, positions, total);
       if (window.Polish) window.Polish.loadHistory();
       if (window.Polish) {
-        const items = ASSETS.map((a) => ({ asset: a, value: Number((account.balances || {})[a] || 0) * (a === 'USDT' ? 1 : Number(prices[a + 'USDT'] || 0)) }));
+        const items = ASSETS.map((a) => ({ asset: a, value: (Number((account.balances || {})[a] || 0) + Number((account.locked || {})[a] || 0)) * (a === 'USDT' ? 1 : Number(prices[a + 'USDT'] || 0)) }));
         const inPos = (positions.open || []).reduce((s, p) => s + Number(p.margin || 0) + Number(p.unrealized_pnl || 0), 0);
         items[0].value += inPos; // margin in open futures positions is still the user's USDT
         window.Polish.allocation('home-alloc', items);
@@ -78,6 +104,7 @@
       const rows = await api(`/api/market/ticker24?symbols=${encodeURIComponent(JSON.stringify(SYMBOLS))}`);
       const bySym = {};
       for (const r of rows) bySym[r.symbol] = r;
+      if (bySym.BTCUSDT) renderMood(Number(bySym.BTCUSDT.priceChangePercent));
       el('home-trending').innerHTML = SYMBOLS.map((sym) => {
         const base = BASE_OF[sym];
         const price = Number(prices[sym] || 0);
@@ -93,7 +120,7 @@
       el('home-trending').querySelectorAll('.trend-row').forEach((row) => {
         row.addEventListener('click', () => {
           if (window.TradeApp) window.TradeApp.setSymbol(row.dataset.symbol);
-          showView('trade');
+          window.App.go(window.App.lastTradeMode ? window.App.lastTradeMode() : 'spot');
         });
       });
     } catch (err) {
@@ -105,11 +132,10 @@
   async function loadProfile() {
     try {
       const [account, positions] = await Promise.all([
-        api('/api/account'),
+        window.App.Session.get(),
         api('/api/futures/positions'),
       ]);
       renderIdentity(account);
-      checkAdmin(account);
       const u = account.tg_user || {};
       el('profile-name').textContent = u.username ? '@' + u.username : (u.first_name || 'Trader');
       el('profile-tgid').textContent = u.id ? String(u.id) : '—';
@@ -127,52 +153,20 @@
     }
   }
 
-  // Switch between Home / Trade / Profile / Admin. Trade accepts a mode
-  // ('spot' | 'futures') from the bottom nav. A mode-less open (trending
-  // tap, admin close) keeps the current Trade mode instead of resetting it.
-  function showView(name, mode) {
-    const adminView = el('admin-view');
-    if (adminView && !adminView.classList.contains('hidden') && window.AdminPanel) {
-      window.AdminPanel.close();
-    }
-    ['home-view', 'trade-view', 'profile-view', 'admin-view'].forEach((id) => {
-      const n = document.getElementById(id);
-      if (n) n.classList.toggle('hidden', id !== name + '-view');
-    });
-    let navMode = mode;
-    if (name === 'trade' && !navMode && window.TradeApp && window.TradeApp.getMode) {
-      navMode = window.TradeApp.getMode();
-    }
-    document.querySelectorAll('.bn-item').forEach((b) => b.classList.remove('active'));
-    // The Trade view has TWO nav items (Spot / Futures): highlight the one
-    // matching the mode. The old selector always took the first
-    // [data-view="trade"] (Spot), so Futures never looked selected.
-    const sel = name === 'trade' && navMode
-      ? `.bn-item[data-view="trade"][data-mode="${navMode}"]`
-      : `.bn-item[data-view="${name}"]`;
-    const nav = document.querySelector(sel);
-    if (nav) nav.classList.add('active');
-    if (name === 'trade') {
-      if (window.TradeApp) {
-        window.TradeApp.ensureChart();
-        if (navMode) window.TradeApp.setMode(navMode);
-      }
-    }
-    if (name === 'home') loadHome();
-    if (name === 'profile') loadProfile();
-  }
-  window.showView = showView;
-
+  let homeTimer = null;
   function init() {
-    document.querySelectorAll('.bn-item[data-view]').forEach((b) => {
-      b.addEventListener('click', (e) => {
-        e.preventDefault();
-        showView(b.dataset.view, b.dataset.mode || undefined);
-      });
+    // Quick actions and the "next step" card are plain links to routes.
+    document.addEventListener('click', (e) => {
+      const copy = e.target.closest && e.target.closest('[data-copy-id]');
+      if (copy) {
+        if (navigator.clipboard) navigator.clipboard.writeText(copy.dataset.copyId).then(() => toast('Telegram ID copied')).catch(() => {});
+        return;
+      }
+      const go = e.target.closest && e.target.closest('[data-go-route]');
+      if (go) { e.preventDefault(); window.App.go(go.dataset.goRoute); }
     });
-    document.querySelectorAll('.quick [data-go]').forEach((a) => a.addEventListener('click', (e) => { e.preventDefault(); showView('trade', a.dataset.go); }));
     const avatar = el('profile-avatar');
-    if (avatar) avatar.addEventListener('click', () => showView('profile'));
+    if (avatar) avatar.addEventListener('click', () => window.App.go('profile'));
     const tgid = el('profile-tgid');
     if (tgid) {
       tgid.addEventListener('click', () => {
@@ -182,19 +176,17 @@
         }
       });
     }
-    // ?mode=spot|futures (e.g. from the Wallet page) opens the Trade view.
-    // ?view=admin (from the Wallet page's Admin item) opens the Admin panel
-    // once the account check confirms the admin (see checkAdmin above).
-    const params = new URLSearchParams(location.search);
-    if (params.get('view') === 'admin') openAdminOnLoad = true;
-    const mode = params.get('mode');
-    if (mode === 'spot' || mode === 'futures') showView('trade', mode);
-    else showView('home');
-    // Keep Home fresh while it is visible.
-    setInterval(() => {
-      const home = el('home-view');
-      if (home && !home.classList.contains('hidden')) loadHome();
-    }, 15000);
+    // Lifecycle: data loads and timers run ONLY while the view is visible.
+    window.App.register('home', {
+      el: el('home-view'),
+      enter() { loadHome(); homeTimer = setInterval(loadHome, 15000); },
+      leave() { clearInterval(homeTimer); homeTimer = null; },
+    });
+    window.App.register('profile', {
+      el: el('profile-view'),
+      enter() { loadProfile(); },
+      leave() {},
+    });
   }
 
   document.addEventListener('DOMContentLoaded', init);
