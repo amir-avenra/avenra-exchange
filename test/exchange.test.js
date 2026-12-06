@@ -8,6 +8,15 @@ const createMemoryStore = require('../src/store-memory');
 const { createRouter } = require('../src/routes');
 const engine = require('../src/engine');
 const { fakePrices, call } = require('./helpers');
+const yahoo = require('../src/yahoo');
+
+// Canned Yahoo Finance chart response (gold, GC=F) for the commodity tests.
+function yahooChart({ price = 3783.3, prevClose = 3627.7, dayHigh = 3821.8, dayLow = 3653.6, volume = 191479, candles = [] } = {}) {
+  const ts = [], o = [], h = [], l = [], c = [], v = [];
+  for (const [t, oo, hh, ll, cc, vv] of candles) { ts.push(t); o.push(oo); h.push(hh); l.push(ll); c.push(cc); v.push(vv); }
+  return { chart: { result: [{ meta: { regularMarketPrice: price, chartPreviousClose: prevClose, regularMarketDayHigh: dayHigh, regularMarketDayLow: dayLow, regularMarketVolume: volume, currency: 'USD', symbol: 'GC=F' }, timestamp: ts, indicators: { quote: [{ open: o, high: h, low: l, close: c, volume: v }] } }], error: null } };
+}
+const stubYahooFetch = (chart) => async () => ({ ok: true, json: async () => chart });
 
 let passed = 0;
 async function t(name, fn) {
@@ -287,6 +296,94 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     r = await A('GET', '/admin/audit');
     const acts = r.body.entries.map((e) => e.action);
     for (const a of ['debit', 'freeze', 'unfreeze', 'force_close', 'cancel_order']) assert.ok(acts.includes(a), a + ' missing from audit: ' + acts);
+  });
+
+  // ---- commodities (Yahoo feed: gold, silver, oil) ----------------------
+  await t('yahoo: quote + klines convert to Binance shapes', async () => {
+    const base = 1780000000; // a Monday 00:00 UTC, 15m grid
+    const candles = [];
+    for (let i = 0; i < 5; i++) candles.push([base + i * 900, 3700 + i, 3705 + i, 3698 + i, 3702 + i, 100 + i]);
+    const chart = yahooChart({ candles });
+    const q = await yahoo.getQuote('XAUUSDT', stubYahooFetch(chart));
+    assert.strictEqual(q.symbol, 'XAUUSDT');
+    assert.strictEqual(q.lastPrice, '3783.3');
+    assert.ok(Math.abs(Number(q.priceChangePercent) - 4.29) < 0.01);
+    assert.strictEqual(q.highPrice, '3821.8');
+    assert.strictEqual(q.lowPrice, '3653.6');
+    const kl = await yahoo.getKlines('XAUUSDT', '15m', 5, stubYahooFetch(chart));
+    assert.strictEqual(kl.length, 5);
+    assert.strictEqual(kl[0][0], base * 1000);
+    assert.strictEqual(kl[4][4], '3706'); // last close
+    assert.strictEqual(kl[0].length, 12); // full Binance kline shape
+    assert.strictEqual(await yahoo.getKlines('BTCUSDT', '15m', 5, stubYahooFetch(chart)), null, 'not a commodity');
+    assert.strictEqual(yahoo.isCommodity('XAUUSDT'), true);
+    assert.strictEqual(yahoo.isCommodity('BTCUSDT'), false);
+  });
+
+  await t('yahoo: 4h candles aggregate four 1h candles', async () => {
+    const base = 1780000000;
+    const candles = [];
+    for (let i = 0; i < 8; i++) candles.push([base + i * 3600, 100 + i, 105 + i, 99 + i, 102 + i, 10]);
+    const kl = await yahoo.getKlines('XAUUSDT', '4h', 10, stubYahooFetch(yahooChart({ candles })));
+    assert.strictEqual(kl.length, 2, '8 hourly -> 2 four-hour candles');
+    assert.strictEqual(kl[0][1], '100'); // open of the first hour
+    assert.strictEqual(kl[0][4], '105'); // close of the fourth hour
+    assert.strictEqual(kl[0][2], '108'); // max high of hours 1-4
+    assert.strictEqual(kl[0][3], '99');  // min low of hours 1-4
+    assert.strictEqual(kl[0][5], '40');  // summed volume
+  });
+
+  await t('yahoo: synthetic book + trades are Binance-shaped', async () => {
+    const book = yahoo.syntheticBook(3783.3, 20);
+    assert.strictEqual(book.bids.length, 20);
+    assert.strictEqual(book.asks.length, 20);
+    assert.ok(Number(book.asks[0][0]) > 3783.3 && Number(book.bids[0][0]) < 3783.3);
+    assert.ok(Number(book.asks[19][0]) > Number(book.asks[0][0]), 'asks ascend');
+    assert.ok(Number(book.bids[19][0]) < Number(book.bids[0][0]), 'bids descend');
+    const trades = yahoo.syntheticTrades(3783.3, 30);
+    assert.strictEqual(trades.length, 30);
+    for (const tr of trades) assert.ok('p' in tr && 'q' in tr && 'T' in tr && 'm' in tr);
+    assert.strictEqual(yahoo.syntheticBook(null), null);
+  });
+
+  await t('routes: commodity klines/depth/trades/ticker24 + spot + futures', async () => {
+    const { store, router } = await setup({ XAUUSDT: '3783.30' });
+    const base = 1780000000;
+    const candles = [];
+    for (let i = 0; i < 5; i++) candles.push([base + i * 900, 3700 + i, 3705 + i, 3698 + i, 3702 + i, 100 + i]);
+    const realFetch = global.fetch;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('yahoo')) return { ok: true, json: async () => yahooChart({ candles }) };
+      if (u.includes('binance')) return { ok: true, json: async () => [{ symbol: 'BTCUSDT', lastPrice: '100000', priceChangePercent: '1.50', highPrice: '101000', lowPrice: '99000', quoteVolume: '1234' }] };
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    try {
+      let r = await call(router, 'GET', '/market/klines', { query: { symbol: 'XAUUSDT', interval: '15m', limit: '5' } });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      assert.strictEqual(r.body.length, 5);
+      assert.strictEqual(r.body[4][4], '3706');
+      r = await call(router, 'GET', '/market/depth', { query: { symbol: 'XAUUSDT', limit: '20' } });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.body.bids.length, 20);
+      assert.strictEqual(r.body.asks.length, 20);
+      r = await call(router, 'GET', '/market/aggTrades', { query: { symbol: 'XAUUSDT', limit: '30' } });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.body.length, 30);
+      r = await call(router, 'GET', '/market/ticker24', { query: { symbols: JSON.stringify(['BTCUSDT', 'XAUUSDT']) } });
+      assert.strictEqual(r.status, 200);
+      const syms = r.body.map((x) => x.symbol).sort();
+      assert.deepStrictEqual(syms, ['BTCUSDT', 'XAUUSDT']);
+      assert.strictEqual(r.body.find((x) => x.symbol === 'XAUUSDT').lastPrice, '3783.3');
+      // Trading the new symbols end to end (spot + futures, same engine).
+      r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'XAUUSDT', side: 'buy', type: 'market', qty: '0.01' } });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      assert.ok(D((await store.getBalances('tg:1')).XAU || '0').eq(D('0.01')), 'bought 0.01 XAU');
+      r = await call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'XAUUSDT', side: 'long', leverage: 10, amount: '100' } });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    } finally {
+      global.fetch = realFetch;
+    }
   });
 
   console.log(`\n${passed} passed`);
