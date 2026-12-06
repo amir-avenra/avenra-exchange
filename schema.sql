@@ -121,3 +121,11 @@ CREATE INDEX IF NOT EXISTS idx_equity_uid_ts ON equity_snapshots (uid, ts);
 INSERT INTO ledger (uid, asset, delta, balance_after, kind)
 SELECT b.uid, b.asset, b.amount, b.amount, 'opening' FROM balances b
 WHERE b.amount <> 0 AND NOT EXISTS (SELECT 1 FROM ledger l WHERE l.uid = b.uid AND l.asset = b.asset);
+
+-- ---- v3: admin controls -----------------------------------------------------
+-- A frozen account cannot open positions or place orders (it can still close
+-- positions and cancel orders, so a freeze never traps a user in a risky trade).
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS frozen BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS frozen_reason TEXT;
+CREATE INDEX IF NOT EXISTS idx_audit_id ON admin_audit (id DESC);
+CREATE INDEX IF NOT EXISTS idx_trades_created ON trades (created_at DESC);
