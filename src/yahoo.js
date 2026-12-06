@@ -185,34 +185,44 @@ async function getQuote(symbol, fetchImpl = fetch) {
   if (hit && hit.pending) return hit.pending;
   const prevData = hit && hit.data ? hit.data : null; // for the metals-API fallback below
   const pending = (async () => {
-    // 5d/15m has candles even when the market is closed (the 1d/1m range can
-    // come back with no candles at all); the meta carries the live price.
-    const result = await fetchChart(yahooSymbol, '5d', '15m', fetchImpl);
-    if (result) return toQuote(result, symbol);
-    // Yahoo unreachable (direct + proxy): gold/silver fall back to a
-    // dedicated metals API for the PRICE only (no candles, so the chart
-    // stays empty but the price + ticker show). Oil has no such API.
+    // Gold/silver: race the fast metals API against Yahoo. Yahoo is
+    // rate-limiting this server's IP (429 in 0.02s), so its direct routes
+    // usually fail and the proxy takes ~3s; the metals API answers in
+    // under a second, so the PRICE is fast even while Yahoo 429s. The
+    // metals API gives only the price (no 24h change/high/low), so its
+    // quote reuses the last Yahoo fields; when Yahoo (or the proxy) wins
+    // the race, the full fresh ticker is used instead.
     const code = GOLD_API[symbol];
     if (code) {
+      const metalsQuote = (async () => {
+        const res = await fetchImpl(`https://api.gold-api.com/price/${code}`, { signal: AbortSignal.timeout(5000) });
+        if (!res.ok) throw new Error('gold-api HTTP ' + res.status);
+        const json = await res.json();
+        const price = Number(json && json.price);
+        if (!Number.isFinite(price) || price <= 0) throw new Error('gold-api bad price');
+        return {
+          symbol,
+          lastPrice: String(price),
+          priceChangePercent: prevData ? prevData.priceChangePercent : '0',
+          highPrice: prevData ? prevData.highPrice : String(price),
+          lowPrice: prevData ? prevData.lowPrice : String(price),
+          quoteVolume: prevData ? prevData.quoteVolume : '0',
+        };
+      })();
+      const yahooQuote = (async () => {
+        // 5d/15m has candles even when the market is closed (the 1d/1m range can
+        // come back with no candles at all); the meta carries the live price.
+        const result = await fetchChart(yahooSymbol, '5d', '15m', fetchImpl);
+        if (!result) throw new Error('yahoo unavailable');
+        return toQuote(result, symbol);
+      })();
       try {
-        const res = await fetchImpl(`https://api.gold-api.com/price/${code}`, { signal: AbortSignal.timeout(8000) });
-        if (res.ok) {
-          const json = await res.json();
-          const price = Number(json && json.price);
-          if (Number.isFinite(price) && price > 0) {
-            return {
-              symbol,
-              lastPrice: String(price),
-              priceChangePercent: prevData ? prevData.priceChangePercent : '0',
-              highPrice: prevData ? prevData.highPrice : String(price),
-              lowPrice: prevData ? prevData.lowPrice : String(price),
-              quoteVolume: prevData ? prevData.quoteVolume : '0',
-            };
-          }
-        }
-      } catch { /* fall through to null */ }
+        return await Promise.any([metalsQuote, yahooQuote]);
+      } catch { return null; }
     }
-    return null;
+    // Oil (and any symbol without a metals API): Yahoo only.
+    const result = await fetchChart(yahooSymbol, '5d', '15m', fetchImpl);
+    return result ? toQuote(result, symbol) : null;
   })();
   quoteCache.set(symbol, { pending });
   try {
