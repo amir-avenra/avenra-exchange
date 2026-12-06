@@ -4,9 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>AVENRA Exchange</title>
-<meta name="theme-color" content="#070a16">
+<meta name="theme-color" content="#050507">
 <meta name="color-scheme" content="dark">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2l12 7v14l-12 7L4 23V9z' fill='%238b6bff'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2l12 7v14l-12 7L4 23V9z' fill='%23ff2e3e'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/css/style.css?v=__APP_VERSION__">
 <link rel="stylesheet" href="/css/polish.css?v=__APP_VERSION__">
 <link rel="stylesheet" href="/css/theme.css?v=__APP_VERSION__">
@@ -41,6 +41,10 @@
         <svg class="hist-svg" viewBox="0 0 300 80" preserveAspectRatio="none" aria-hidden="true"></svg>
         <p class="hist-note muted">The curve builds as you use the app.</p>
       </div>
+    </div>
+    <div class="dw-row" role="group" aria-label="Deposit and withdraw">
+      <button class="dw-deposit" id="home-deposit" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0l-4.5-4.5M12 16l4.5-4.5"/><path d="M4 20h16"/></svg>Deposit</button>
+      <button class="dw-withdraw" id="home-withdraw" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V8m0 0L7.5 12.5M12 8l4.5 4.5"/><path d="M4 4h16"/></svg>Withdraw</button>
     </div>
     <div class="next-card hidden" id="home-next" role="status"></div>
     <nav class="quick" aria-label="Quick actions">
