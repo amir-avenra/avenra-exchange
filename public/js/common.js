@@ -1,7 +1,21 @@
 // Shared helpers: API client, formatting, toast.
-const SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT'];
-const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP'];
-const BASE_OF = { BTCUSDT: 'BTC', ETHUSDT: 'ETH', BNBUSDT: 'BNB', SOLUSDT: 'SOL', XRPUSDT: 'XRP' };
+// Crypto pairs come from Binance; the three commodities (gold, silver, oil)
+// are priced by Yahoo Finance (see src/yahoo.js) and quoted in USDT.
+const SYMBOLS = [
+  'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT',
+  'TONUSDT', 'NOTUSDT', 'DOGEUSDT', 'TRXUSDT', 'ADAUSDT', 'LINKUSDT',
+  'AVAXUSDT', 'XLMUSDT', 'SUIUSDT', 'LTCUSDT', 'DOTUSDT',
+  'XAUUSDT', 'XAGUSDT', 'WTIUSDT',
+];
+const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'TON', 'NOT', 'DOGE', 'TRX', 'ADA', 'LINK', 'AVAX', 'XLM', 'SUI', 'LTC', 'DOT', 'XAU', 'XAG', 'WTI'];
+const BASE_OF = {
+  BTCUSDT: 'BTC', ETHUSDT: 'ETH', BNBUSDT: 'BNB', SOLUSDT: 'SOL', XRPUSDT: 'XRP',
+  TONUSDT: 'TON', NOTUSDT: 'NOT', DOGEUSDT: 'DOGE', TRXUSDT: 'TRX', ADAUSDT: 'ADA',
+  LINKUSDT: 'LINK', AVAXUSDT: 'AVAX', XLMUSDT: 'XLM', SUIUSDT: 'SUI', LTCUSDT: 'LTC',
+  DOTUSDT: 'DOT', XAUUSDT: 'XAU', XAGUSDT: 'XAG', WTIUSDT: 'WTI',
+};
+// Priced by Yahoo, not Binance: no Binance websocket stream exists for them.
+const COMMODITY_SYMBOLS = ['XAUUSDT', 'XAGUSDT', 'WTIUSDT'];
 
 // Telegram Mini App identity: when the page runs inside Telegram,
 // window.Telegram.WebApp.initData holds the signed user payload.
@@ -34,7 +48,14 @@ function fmtNum(value, maxDecimals = 8) {
 function fmtPrice(symbol, price) {
   const p = Number(price);
   if (!Number.isFinite(p)) return '—';
-  const decimals = symbol === 'XRPUSDT' ? 4 : 2;
+  // Decimals follow the price so cheap coins stay readable: NOT at $0.002
+  // needs 6 decimals, DOGE at $0.15 needs 4, everything $1+ keeps 2.
+  // XRP keeps its old 4-decimal display.
+  let decimals;
+  if (symbol === 'XRPUSDT') decimals = 4;
+  else if (p >= 1) decimals = 2;
+  else if (p >= 0.1) decimals = 4;
+  else decimals = 6;
   return p.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 }
 function fmtUsd(value) {
