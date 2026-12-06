@@ -16,6 +16,7 @@ function fakePrices(initial = {}) {
   return {
     p, getPrice: (s) => p[s] || null, getAll: () => ({ ...p }),
     fetchOnce: async (s) => p[s] || null, SYMBOLS: Object.keys(p), HOSTS: [], isFresh: () => true,
+    status: () => Object.fromEntries(Object.keys(p).map((k) => [k, { price: p[k], age_ms: 10, fresh: true }])),
   };
 }
 
