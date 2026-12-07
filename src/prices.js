@@ -1,19 +1,22 @@
 // Server-side price feed.
 // Crypto: polls Binance public REST ticker (no API keys). Falls back to
 // Binance's public data mirror if the main host is unreachable.
-// Commodities (gold, silver, oil): Yahoo Finance chart API (GC=F, SI=F,
-// CL=F) — Binance lists no gold/silver/oil. Quoted in USD; the app
-// treats 1 USD = 1 USDT, so the engine, balances and fees all stay in
-// USDT. Used for market-order execution, limit-order matching, futures
-// PnL and automatic liquidation. Falls back to the last fresh quote.
-const yahoo = require('./yahoo');
+// Commodities (gold, silver, oil): Hyperliquid's public info API — the
+// xyz HIP-3 dex lists gold (xyz:GOLD), silver (xyz:SILVER) and WTI crude
+// (xyz:CL) with live mids + klines, fast like Binance and no key. Quoted
+// in USD; the app treats 1 USD = 1 USDT, so the engine, balances and fees
+// all stay in USDT. Falls back to Yahoo (then gold-api / the proxy) when
+// Hyperliquid is unreachable. Used for market-order execution, limit-order
+// matching, futures PnL and automatic liquidation. Falls back to the last
+// fresh quote.
+const hyperliquid = require('./hyperliquid');
 
 const CRYPTO_SYMBOLS = [
   'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT',
   'GRAMUSDT', 'NOTUSDT', 'DOGEUSDT', 'TRXUSDT', 'ADAUSDT', 'LINKUSDT',
   'AVAXUSDT', 'XLMUSDT', 'SUIUSDT', 'LTCUSDT', 'DOTUSDT',
 ];
-const SYMBOLS = [...CRYPTO_SYMBOLS, ...yahoo.COMMODITY_SYMBOLS];
+const SYMBOLS = [...CRYPTO_SYMBOLS, ...hyperliquid.COMMODITY_SYMBOLS];
 const HOSTS = ['https://api.binance.com', 'https://data-api.binance.vision'];
 
 const cache = {}; // symbol -> { price: string, ts: number }
@@ -50,7 +53,7 @@ function isFresh() {
 
 async function fetchCommodityOnce(symbol) {
   try {
-    const q = await yahoo.getQuote(symbol);
+    const q = await hyperliquid.getQuote(symbol);
     if (q && q.lastPrice) {
       cache[symbol] = { price: String(q.lastPrice), ts: Date.now() };
       return cache[symbol].price;
@@ -60,7 +63,7 @@ async function fetchCommodityOnce(symbol) {
 }
 
 async function fetchOnce(symbol) {
-  if (yahoo.isCommodity(symbol)) return fetchCommodityOnce(symbol);
+  if (hyperliquid.isCommodity(symbol)) return fetchCommodityOnce(symbol);
   for (const host of HOSTS) {
     try {
       const res = await fetch(`${host}/api/v3/ticker/price?symbol=${symbol}`, { signal: AbortSignal.timeout(5000) });
@@ -96,12 +99,12 @@ async function refresh() {
       // try next host
     }
   }
-  // Commodities come from Yahoo, in parallel (one small chart fetch each).
-  const quotes = await Promise.all(yahoo.COMMODITY_SYMBOLS.map((s) => yahoo.getQuote(s).catch(() => null)));
-  for (let i = 0; i < yahoo.COMMODITY_SYMBOLS.length; i++) {
+  // Commodities come from Hyperliquid, in parallel (one small request each).
+  const quotes = await Promise.all(hyperliquid.COMMODITY_SYMBOLS.map((s) => hyperliquid.getQuote(s).catch(() => null)));
+  for (let i = 0; i < hyperliquid.COMMODITY_SYMBOLS.length; i++) {
     const q = quotes[i];
     if (q && q.lastPrice) {
-      cache[yahoo.COMMODITY_SYMBOLS[i]] = { price: String(q.lastPrice), ts: Date.now() };
+      cache[hyperliquid.COMMODITY_SYMBOLS[i]] = { price: String(q.lastPrice), ts: Date.now() };
       ok = true;
     }
   }
@@ -115,6 +118,6 @@ function start() {
 }
 
 module.exports = {
-  SYMBOLS, CRYPTO_SYMBOLS, COMMODITY_SYMBOLS: yahoo.COMMODITY_SYMBOLS,
-  isCommodity: yahoo.isCommodity, HOSTS, getPrice, getAll, fetchOnce, refresh, start, isFresh, status, _cache: cache,
+  SYMBOLS, CRYPTO_SYMBOLS, COMMODITY_SYMBOLS: hyperliquid.COMMODITY_SYMBOLS,
+  isCommodity: hyperliquid.isCommodity, HOSTS, getPrice, getAll, fetchOnce, refresh, start, isFresh, status, _cache: cache,
 };
