@@ -89,6 +89,11 @@
     lens.style.transform = `translateX(${active.offsetLeft}px)`;
     if (instant) { void lens.offsetWidth; lens.style.transition = ''; }
   }
+  // Tiny haptic tick on tab change inside Telegram (no-op elsewhere).
+  document.addEventListener('click', (e) => {
+    if (!(e.target.closest && e.target.closest('#dock .dock-item'))) return;
+    try { const h = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.HapticFeedback; if (h) h.selectionChanged(); } catch { /* ignore */ }
+  });
   window.addEventListener('resize', () => moveLens(true));
 
   // ----------------------------------------------------------------- router
