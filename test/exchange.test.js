@@ -445,6 +445,89 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     yahoo._clearCache();
   });
 
+  // ---- Hyperliquid (fast commodity feed) ---------------------------------
+  const hl = require('../src/hyperliquid');
+  const HL_STEP = { '1m': 60000, '3m': 180000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '1d': 86400000 };
+  function hlCandles({ coin = 'xyz:GOLD', interval = '15m', base = 1780000000, count = 5, start = 3700 } = {}) {
+    const stepMs = HL_STEP[interval] || 900000;
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      out.push({
+        t: base * 1000 + i * stepMs, T: base * 1000 + (i + 1) * stepMs - 1,
+        s: coin, i: interval,
+        o: String(start + i), h: String(start + 5 + i), l: String(start - 2 + i),
+        c: String(start + 2 + i), v: String(100 + i), n: 10 + i,
+      });
+    }
+    return out;
+  }
+  function stubHLFetch({ mids = { 'xyz:GOLD': '3788.95', 'xyz:SILVER': '46.188', 'xyz:CL': '83.704' } } = {}) {
+    return async (url, opts) => {
+      const body = JSON.parse((opts && opts.body) || '{}');
+      if (body.type === 'allMids') return { ok: true, json: async () => mids };
+      if (body.type === 'candleSnapshot') {
+        const req = body.req || {};
+        if (req.interval === '1d') {
+          // Two daily candles: yesterday (complete) + today (live).
+          return { ok: true, json: async () => [
+            { t: 1779900000000, T: 1779986399999, s: req.coin, i: '1d', o: '3700', h: '3750', l: '3680', c: '3720', v: '1000', n: 100 },
+            { t: 1779986400000, T: 1780072799999, s: req.coin, i: '1d', o: '3720', h: '3800', l: '3710', c: '3788.95', v: '1200', n: 120 },
+          ] };
+        }
+        return { ok: true, json: async () => hlCandles({ coin: req.coin, interval: req.interval }) };
+      }
+      return { ok: false, status: 400, json: async () => ({}) };
+    };
+  }
+
+  await t('hyperliquid: quote from allMids + daily candles', async () => {
+    hl._clearCache(); yahoo._clearCache();
+    const q = await hl.getQuote('XAUUSDT', stubHLFetch());
+    assert.strictEqual(q.symbol, 'XAUUSDT');
+    assert.strictEqual(q.lastPrice, '3788.95');
+    // change = (3788.95 - 3720) / 3720 * 100 = 1.853...%
+    assert.ok(Math.abs(Number(q.priceChangePercent) - 1.853) < 0.01, 'change ' + q.priceChangePercent);
+    assert.strictEqual(q.highPrice, '3800');
+    assert.strictEqual(q.lowPrice, '3680');
+    assert.strictEqual(q.quoteVolume, '2200');
+    assert.strictEqual(hl.isCommodity('XAUUSDT'), true);
+    assert.strictEqual(hl.isCommodity('BTCUSDT'), false);
+    hl._clearCache();
+  });
+
+  await t('hyperliquid: klines convert to Binance shape', async () => {
+    hl._clearCache();
+    const kl = await hl.getKlines('XAUUSDT', '15m', 5, stubHLFetch());
+    assert.strictEqual(kl.length, 5);
+    assert.strictEqual(kl[0][0], 1780000000000);
+    assert.strictEqual(kl[0][1], '3700'); // open
+    assert.strictEqual(kl[4][4], '3706'); // last close (3700+4+2)
+    assert.strictEqual(kl[0].length, 12); // full Binance kline shape
+    assert.strictEqual(await hl.getKlines('BTCUSDT', '15m', 5, stubHLFetch()), null, 'not a commodity');
+    hl._clearCache();
+  });
+
+  await t('hyperliquid: 6h aggregates six 1h candles', async () => {
+    hl._clearCache();
+    const kl = await hl.getKlines('XAUUSDT', '6h', 10, stubHLFetch());
+    assert.strictEqual(kl.length, 1, '5 hourly -> 1 six-hour candle');
+    assert.strictEqual(kl[0][1], '3700'); // open of the first hour
+    hl._clearCache();
+  });
+
+  await t('hyperliquid: falls back to Yahoo when Hyperliquid is down', async () => {
+    hl._clearCache(); yahoo._clearCache();
+    const chart = yahooChart({ candles: [[1780000000, 3700, 3705, 3698, 3702, 100]] });
+    // Hyperliquid calls throw; every other URL returns the Yahoo chart.
+    const mixed = async (url) => {
+      if (String(url).includes('hyperliquid')) throw new Error('connect ECONNREFUSED');
+      return { ok: true, json: async () => chart };
+    };
+    const q = await hl.getQuote('XAUUSDT', mixed);
+    assert.ok(q && q.lastPrice === '3783.3', 'yahoo fallback quote, got ' + JSON.stringify(q));
+    hl._clearCache(); yahoo._clearCache();
+  });
+
   await t('yahoo: synthetic book + trades are Binance-shaped', async () => {
     const book = yahoo.syntheticBook(3783.3, 20);
     assert.strictEqual(book.bids.length, 20);
