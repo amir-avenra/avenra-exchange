@@ -14,6 +14,21 @@ const BASE_OF = {
   LINKUSDT: 'LINK', AVAXUSDT: 'AVAX', XLMUSDT: 'XLM', SUIUSDT: 'SUI', LTCUSDT: 'LTC',
   DOTUSDT: 'DOT', XAUUSDT: 'XAU', XAGUSDT: 'XAG', WTIUSDT: 'WTI',
 };
+// One colour per asset, used by every chart/legend/ring so a coin never
+// changes colour between screens. Unknown assets fall back to grey.
+const ASSET_COLORS = {
+  USDT: '#26c6a0', BTC: '#f7931a', ETH: '#7c8cff', BNB: '#f0b90b', SOL: '#b36bff', XRP: '#9fb3c8',
+  GRAM: '#3ea6ff', NOT: '#f4f4f5', DOGE: '#e0b84a', TRX: '#ff4d5e', ADA: '#4f8cff', LINK: '#3a6bff',
+  AVAX: '#ff5a5a', XLM: '#c8d3e0', SUI: '#5ec8ff', LTC: '#b8c2d0', DOT: '#ff3d9a',
+  XAU: '#ffd24a', XAG: '#cfd6df', WTI: '#8a8f98',
+};
+function assetColor(a) { return ASSET_COLORS[a] || '#8d8d9b'; }
+// Fixed 2-decimal number with thousands separators (balances in the header
+// must not flicker between "26,821.1" and "26,821.10").
+function fmt2(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '—';
+}
 // Priced by Yahoo, not Binance: no Binance websocket stream exists for them.
 const COMMODITY_SYMBOLS = ['XAUUSDT', 'XAGUSDT', 'WTIUSDT'];
 
