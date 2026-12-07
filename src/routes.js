@@ -8,7 +8,7 @@
 const express = require('express');
 const { D, SPOT_FEE_RATE, FUTURES_TAKER_FEE_RATE, liquidationPrice, unrealizedPnl, roe } = require('./money');
 const { SYMBOLS, HOSTS } = require('./prices');
-const yahoo = require('./yahoo');
+const hyperliquid = require('./hyperliquid');
 const engine = require('./engine');
 const { verifyInitData, isAdminId } = require('./telegram');
 const tradeEvents = require('./events');
@@ -281,10 +281,10 @@ function createRouter(store, prices) {
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
     if (!KLINE_INTERVALS.includes(interval)) return res.status(400).json({ error: 'invalid interval' });
     const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 200, 1), 1000);
-    if (yahoo.isCommodity(symbol)) {
-      // Commodities have no Binance klines: Yahoo OHLC, converted to the
-      // Binance kline shape the client already reads.
-      const kl = await yahoo.getKlines(symbol, interval, limit);
+    if (hyperliquid.isCommodity(symbol)) {
+      // Commodities have no Binance klines: Hyperliquid OHLC, converted to
+      // the Binance kline shape the client already reads.
+      const kl = await hyperliquid.getKlines(symbol, interval, limit);
       if (!kl) return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
       return res.json(kl);
     }
@@ -300,11 +300,11 @@ function createRouter(store, prices) {
     const allowed = [5, 10, 20, 50, 100, 500, 1000];
     const wanted = Number(req.query.limit) || 20;
     const limit = allowed.find((v) => v >= wanted) || 1000;
-    if (yahoo.isCommodity(symbol)) {
-      // No real book for commodities (Yahoo is a price feed, not an
-      // exchange): a deterministic ladder around the live mark.
+    if (hyperliquid.isCommodity(symbol)) {
+      // No real book for commodities (Hyperliquid mids are a price feed,
+      // not our order book): a deterministic ladder around the live mark.
       const price = prices.getPrice(symbol);
-      const book = price ? yahoo.syntheticBook(price, limit) : null;
+      const book = price ? hyperliquid.syntheticBook(price, limit) : null;
       if (!book) return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
       return res.json(book);
     }
@@ -315,9 +315,9 @@ function createRouter(store, prices) {
     const { symbol } = req.query;
     if (!validSymbol(symbol)) return res.status(400).json({ error: 'invalid symbol' });
     const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 30, 1), 1000);
-    if (yahoo.isCommodity(symbol)) {
+    if (hyperliquid.isCommodity(symbol)) {
       const price = prices.getPrice(symbol);
-      const trades = price ? yahoo.syntheticTrades(price, limit) : null;
+      const trades = price ? hyperliquid.syntheticTrades(price, limit) : null;
       if (!trades) return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
       return res.json(trades);
     }
@@ -343,10 +343,10 @@ function createRouter(store, prices) {
     } else {
       return res.status(400).json({ error: 'symbols or symbol required' });
     }
-    // Binance covers the crypto symbols; commodities come from Yahoo.
+    // Binance covers the crypto symbols; commodities come from Hyperliquid.
     // Merge both into one Binance-shaped array (the client iterates it).
-    const cryptoSyms = symbols.filter((s) => !yahoo.isCommodity(s));
-    const commSyms = symbols.filter((s) => yahoo.isCommodity(s));
+    const cryptoSyms = symbols.filter((s) => !hyperliquid.isCommodity(s));
+    const commSyms = symbols.filter((s) => hyperliquid.isCommodity(s));
     const out = [];
     if (cryptoSyms.length) {
       try {
@@ -357,7 +357,7 @@ function createRouter(store, prices) {
       }
     }
     for (const s of commSyms) {
-      const q = await yahoo.getQuote(s).catch(() => null);
+      const q = await hyperliquid.getQuote(s).catch(() => null);
       if (q) out.push(q);
     }
     if (!out.length) return res.status(502).json({ error: 'Market data unavailable, try again in a moment' });
