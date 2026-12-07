@@ -568,6 +568,8 @@
     });
     window.addEventListener('resize', fitCharts);
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+    // asset list comes from the shared ASSETS constant, so new markets are creditable automatically
+    el('admin-credit-asset').innerHTML = ASSETS.map((a) => `<option>${a}</option>`).join('');
     setCreditDir('credit');
   }
 
