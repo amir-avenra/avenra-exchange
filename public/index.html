@@ -54,7 +54,7 @@
     </nav>
     <div class="panel glass alloc hidden" id="home-alloc"><h3>Allocation</h3><div class="alloc-bar"></div><div class="alloc-legend"></div></div>
     <div class="panel glass">
-      <h3>Trending</h3>
+      <h3>Top movers · 24h</h3>
       <div id="home-trending"><p class="empty">Loading…</p></div>
     </div>
   </section>
@@ -65,7 +65,7 @@
       <button class="uid-chip" id="uid-chip" title="Tap to copy your Telegram ID">ID <b id="uid-value">…</b></button></div>
     <div class="glass wallet-hero">
       <div class="wh-ring"><svg viewBox="0 0 120 120" aria-hidden="true"><circle class="ring-bg" cx="60" cy="60" r="48"/><g id="wallet-ring"></g></svg><div class="wh-center"><span>Total</span><b id="wallet-total-value">$0.00</b></div></div>
-      <div class="alloc-legend" id="wallet-legend"></div>
+      <div class="wh-side"><span class="wh-cap">Allocation</span><div class="alloc-legend" id="wallet-legend"></div></div>
     </div>
     <div class="panel glass">
       <h3>Balances</h3>
@@ -73,6 +73,7 @@
         <thead><tr><th>Asset</th><th>Balance</th><th>Price</th><th>Value</th></tr></thead>
         <tbody id="wallet-body"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
       </table>
+      <button class="more-btn hidden" id="wallet-more" type="button"></button>
     </div>
     <div class="panel glass">
       <h3>History</h3>
@@ -228,7 +229,7 @@
   <div class="tickerbar" id="tickerbar">
     <div class="tb-main">
       <img class="coin-icon lg" id="pair-icon" src="/img/btc.svg" alt="">
-      <div class="tb-id"><span class="ph-symbol" id="pair-symbol">BTC/USDT</span><span class="mode-chip" id="mode-chip">SPOT</span></div>
+      <div class="tb-id"><span class="ph-symbol" id="pair-symbol">BTC/USDT</span><span class="tb-sub"><span class="mode-chip" id="mode-chip">SPOT</span><button class="fav-btn" id="fav-btn" type="button" aria-pressed="false" aria-label="Add to favorites">★</button></span></div>
       <div class="tb-px"><span class="ph-price" id="pair-price">—</span><span class="ph-change" id="pair-change">—</span></div>
     </div>
     <div class="tb-stats">
