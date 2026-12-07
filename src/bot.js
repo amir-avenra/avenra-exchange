@@ -132,6 +132,16 @@ function fmtSignedUsd(n) {
 // Layout rules: one fact per line, every value labelled, entry and exit
 // on separate lines (never crammed together with a backwards arrow),
 // money always with 2 decimals.
+// RTL: Telegram decides each line's direction from its first strong
+// character, so a line starting with a Latin symbol or a number renders
+// LTR and the mixed Persian/number text gets jumbled (labels and values
+// swap sides). Every line is prefixed with U+200F (RIGHT-TO-LEFT MARK),
+// which forces the whole alert RTL: right-aligned, Persian labels on the
+// right, values in the right order. The mark is invisible and the smoke
+// tests match on substrings, so it changes nothing but the direction.
+const RTL = '\u200F';
+function rtlLines(lines) { return lines.map((l) => RTL + l).join('\n'); }
+
 function formatTradeAlert(ev) {
   if (!ev || !ev.type) return null;
   const who = ev.user_name ? `${ev.user} (${ev.user_name})` : (ev.user || '');
@@ -152,7 +162,7 @@ function formatTradeAlert(ev) {
     if (ev.tp_price != null) lines.push(`🟢 حد سود: ${fmtMoney(ev.tp_price)}`);
     if (ev.sl_price != null) lines.push(`🔴 حد ضرر: ${fmtMoney(ev.sl_price)}`);
     lines.push(`💥 لیکویید: ${fmtMoney(ev.liquidation_price)}`);
-    return lines.join('\n');
+    return rtlLines(lines);
   }
   if (ev.type === 'futures_close') {
     const pnl = Number(ev.realized_pnl || 0);
@@ -173,7 +183,7 @@ function formatTradeAlert(ev) {
     ];
     if (ev.fee != null) lines.push(`💸 کارمزد: $${fmtMoney(fee)}`);
     if (roe !== null) lines.push(`📊 بازده: ${roe >= 0 ? '+' : ''}${roe.toFixed(2)}٪`);
-    return lines.join('\n');
+    return rtlLines(lines);
   }
   if (ev.type === 'futures_liquidated') {
     const pnl = Number(ev.realized_pnl || 0);
@@ -186,7 +196,7 @@ function formatTradeAlert(ev) {
       `💵 سود/زیان: ${fmtSignedUsd(pnl)}`,
     ];
     if (ev.fee != null) lines.push(`💸 کارمزد: $${fmtMoney(Number(ev.fee || 0))}`);
-    return lines.join('\n');
+    return rtlLines(lines);
   }
   if (ev.type === 'spot_fill') {
     const base = String(ev.symbol || '').replace('USDT', '');
@@ -194,7 +204,12 @@ function formatTradeAlert(ev) {
     const money = ev.side === 'buy'
       ? `💰 مجموع: ${fmtMoney(ev.total)} USDT${pct}`
       : `💰 دریافت: ${fmtMoney(ev.total)} USDT${pct}`;
-    return `🔔 معامله‌ی جدید — اسپات\n👤 کاربر: ${who}\n${verb} ${base} (${fmtAlertNum(ev.qty, 6)}) @ ${fmtMoney(ev.price)}\n${money}`;
+    return rtlLines([
+      '🔔 معامله‌ی جدید — اسپات',
+      `👤 کاربر: ${who}`,
+      `${verb} ${base} (${fmtAlertNum(ev.qty, 6)}) @ ${fmtMoney(ev.price)}`,
+      money,
+    ]);
   }
   return null;
 }
