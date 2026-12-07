@@ -102,17 +102,16 @@
   }, true);
 
   // ---- allocation bar ------------------------------------------------------
-  const COLORS = { USDT: '#26a17b', BTC: '#f7931a', ETH: '#627eea', BNB: '#f0b90b', SOL: '#9b6bff', XRP: '#9aa7b4' };
-  function allocation(containerId, items) {
+    function allocation(containerId, items) {
     const box = document.getElementById(containerId);
     if (!box) return;
     const rows = items.filter((i) => i.value > 0.005).sort((a, b) => b.value - a.value);
     const total = rows.reduce((s, i) => s + i.value, 0);
     if (!total) { box.classList.add('hidden'); return; }
     box.classList.remove('hidden');
-    box.querySelector('.alloc-bar').innerHTML = rows.map((i) => `<i style="flex:${(i.value / total).toFixed(4)} 1 0;background:${COLORS[i.asset] || '#888'}"></i>`).join('');
+    box.querySelector('.alloc-bar').innerHTML = rows.map((i) => `<i style="flex:${(i.value / total).toFixed(4)} 1 0;background:${assetColor(i.asset)}"></i>`).join('');
     box.querySelector('.alloc-legend').innerHTML = rows.map((i) =>
-      `<span style="--c:${COLORS[i.asset] || '#888'}">${esc(i.asset)}<b>${(i.value / total * 100).toFixed(1)}%</b></span>`).join('');
+      `<span style="--c:${assetColor(i.asset)}">${esc(i.asset)}<b>${(i.value / total * 100).toFixed(1)}%</b></span>`).join('');
   }
 
   // ---- order confirmation (user can switch it off in Profile) --------------
