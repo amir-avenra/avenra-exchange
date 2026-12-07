@@ -3,8 +3,8 @@
 // Wallet tab is visible (lifecycle owned by app.js).
 (function () {
   const $ = (id) => document.getElementById(id);
-  const COLORS = { USDT: '#2dd4a7', BTC: '#ffb340', ETH: '#7c8cff', BNB: '#ffd84d', SOL: '#c06bff', XRP: '#8fa3b8' };
   let timers = [];
+  let showAll = false;
 
   function ring(items, total) {
     const g = $('wallet-ring');
@@ -13,13 +13,13 @@
     let offset = 0;
     g.innerHTML = total > 0 ? items.filter((i) => i.value > 0.005).map((i) => {
       const len = (i.value / total) * C;
-      const seg = `<circle cx="60" cy="60" r="48" fill="none" stroke="${COLORS[i.asset] || '#888'}" stroke-width="12" stroke-dasharray="${Math.max(0, len - 2).toFixed(2)} ${(C - Math.max(0, len - 2)).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 60 60)" stroke-linecap="butt"/>`;
+      const seg = `<circle cx="60" cy="60" r="48" fill="none" stroke="${assetColor(i.asset)}" stroke-width="12" stroke-dasharray="${Math.max(0, len - 2).toFixed(2)} ${(C - Math.max(0, len - 2)).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 60 60)" stroke-linecap="butt"/>`;
       offset += len;
       return seg;
     }).join('') : '';
     const legend = $('wallet-legend');
     if (legend) legend.innerHTML = total > 0 ? items.filter((i) => i.value > 0.005).sort((a, b) => b.value - a.value)
-      .map((i) => `<span style="--c:${COLORS[i.asset] || '#888'}">${esc(i.asset)}<b>${(i.value / total * 100).toFixed(1)}%</b></span>`).join('') : '<span class="muted">No assets yet</span>';
+      .map((i) => `<span style="--c:${assetColor(i.asset)}">${esc(i.asset)}<b>${(i.value / total * 100).toFixed(1)}%</b></span>`).join('') : '<span class="muted">No assets yet</span>';
   }
 
   async function refresh() {
@@ -31,6 +31,7 @@
       // Open positions count at mark-to-market (margin + unrealized PnL).
       for (const p of (positions.open || [])) total += Number(p.margin || 0) + Number(p.unrealized_pnl || 0);
       const items = [];
+      let hidden = 0;
       const rows = ASSETS.map((asset) => {
         const free = Number(balances[asset] || 0);
         const lk = Number(locked[asset] || 0);
@@ -38,6 +39,7 @@
         const value = (free + lk) * price;
         total += value;
         items.push({ asset, value });
+        if (!showAll && asset !== 'USDT' && free + lk === 0) { hidden++; return ''; }
         return `<tr>
           <td><span class="asset-cell">${asset === 'USDT' ? '<i class="usdt-dot"></i>' : `<img class="coin-icon" src="/img/${asset.toLowerCase()}.svg" alt="">`}<b>${asset}</b></span></td>
           <td>${fmtNum(free)}${lk > 0 ? `<br><small class="muted">+ ${fmtNum(lk)} in orders</small>` : ''}</td>
@@ -49,9 +51,11 @@
       const inPos = (positions.open || []).reduce((s, p) => s + Number(p.margin || 0) + Number(p.unrealized_pnl || 0), 0);
       items[0].value += inPos;
       $('wallet-body').innerHTML = rows;
+      const more = $('wallet-more');
+      if (more) { more.classList.toggle('hidden', hidden === 0 && !showAll); more.textContent = showAll ? 'Hide empty assets' : `Show ${hidden} more asset${hidden === 1 ? '' : 's'}`; }
       ring(items, total);
       $('wallet-total-value').textContent = fmtUsd(total);
-      $('total-balance-value').textContent = fmtNum(total, 2);
+      $('total-balance-value').textContent = fmt2(total);
       $('uid-value').textContent = account.tg_user ? String(account.tg_user.id) : account.uid;
     } catch (err) {
       toast(err.message, 'err');
@@ -87,6 +91,7 @@
         loadLedger();
         return;
       }
+      if (e.target.closest && e.target.closest('#wallet-more')) { showAll = !showAll; refresh(); return; }
       if (e.target.closest && e.target.closest('#uid-chip')) {
         const id = $('uid-value').textContent;
         if (navigator.clipboard) navigator.clipboard.writeText(id).catch(() => {});
