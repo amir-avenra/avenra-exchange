@@ -936,7 +936,7 @@
     for (const [asset, amount] of Object.entries(state.balances)) total += assetValue(asset, amount);
     for (const [asset, amount] of Object.entries(state.locked || {})) total += assetValue(asset, amount); // reserved by limit orders
     const totalEl = document.getElementById('total-balance-value');
-    if (totalEl) totalEl.textContent = fmtNum(total, 2);
+    if (totalEl) totalEl.textContent = fmt2(total);
     updateSpotPreview();
     updateFuturesPreview();
   }
@@ -954,6 +954,7 @@
     const sym = state.symbol;
     const symEl = document.getElementById('pair-symbol');
     if (symEl) symEl.textContent = sym.replace('USDT', '/USDT');
+    renderFavBtn();
     const iconEl = document.getElementById('pair-icon');
     if (iconEl) iconEl.src = '/img/' + BASE_OF[sym].toLowerCase() + '.svg';
     const priceEl = document.getElementById('pair-price');
@@ -1003,6 +1004,9 @@
     if (state.symbol === symbol) return;
     state.symbol = symbol;
     document.querySelectorAll('.pair-card').forEach((el) => el.classList.toggle('active', el.dataset.symbol === symbol));
+    // keep the chosen pair visible in the (now long) horizontal strip
+    const activeCard = document.querySelector('.pair-card.active');
+    if (activeCard && activeCard.scrollIntoView) { try { activeCard.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' }); } catch { /* old webview */ } }
     document.getElementById('spot-base').textContent = BASE_OF[symbol];
     document.getElementById('fut-base').textContent = BASE_OF[symbol];
     renderPairHeader();
@@ -1019,6 +1023,27 @@
   // name in the header opens a searchable list (like other exchanges),
   // grouped Crypto / Commodities, with live price + 24h change.
   const PAIR_NAMES = { XAU: 'Gold', XAG: 'Silver', WTI: 'Oil', GRAM: 'Gram', NOT: 'Notcoin' };
+  // Favourites: a per-device list of pairs, pinned to the top of the picker.
+  const FAV_KEY = 'ex_favs';
+  function loadFavs() {
+    try { const v = JSON.parse(localStorage.getItem(FAV_KEY) || '[]'); return Array.isArray(v) ? v.filter((x) => SYMBOLS.includes(x)) : []; } catch { return []; }
+  }
+  let favs = loadFavs();
+  function isFav(sym) { return favs.includes(sym); }
+  function toggleFav(sym) {
+    favs = isFav(sym) ? favs.filter((x) => x !== sym) : [...favs, sym];
+    try { localStorage.setItem(FAV_KEY, JSON.stringify(favs)); } catch { /* private mode: lasts until reload */ }
+    renderFavBtn();
+    renderPairList();
+  }
+  function renderFavBtn() {
+    const b = document.getElementById('fav-btn');
+    if (!b) return;
+    const on = isFav(state.symbol);
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.setAttribute('aria-label', on ? 'Remove from favorites' : 'Add to favorites');
+  }
   let pairPickerEl = null;
   function pairDisplayName(sym) {
     const base = BASE_OF[sym];
@@ -1035,6 +1060,8 @@
     pairPickerEl = sheet;
     sheet.addEventListener('click', (e) => {
       if (e.target.closest('[data-close]')) { closePairPicker(); return; }
+      const star = e.target.closest('[data-fav]');
+      if (star) { toggleFav(star.dataset.fav); return; }
       const row = e.target.closest('[data-pair]');
       if (row) { setSymbol(row.dataset.pair); closePairPicker(); }
     });
@@ -1052,7 +1079,7 @@
     if (!pairPickerEl) return;
     const q = (pairPickerEl.querySelector('#pair-search').value || '').trim().toLowerCase();
     const list = pairPickerEl.querySelector('#pair-list');
-    const groups = [['Crypto', SYMBOLS.filter((s) => !COMMODITY_SYMBOLS.includes(s))], ['Commodities', SYMBOLS.filter((s) => COMMODITY_SYMBOLS.includes(s))]];
+    const groups = [['Favorites', favs.slice()], ['Crypto', SYMBOLS.filter((s) => !COMMODITY_SYMBOLS.includes(s))], ['Commodities', SYMBOLS.filter((s) => COMMODITY_SYMBOLS.includes(s))]];
     let html = '';
     for (const [label, syms] of groups) {
       const rows = syms.filter((s) => {
@@ -1062,7 +1089,7 @@
       }).map((s) => {
         const px = state.serverPrices[s] || state.ticker24Price[s];
         const chg = state.ticker24[s];
-        return `<button type="button" class="pair-row${s === state.symbol ? ' active' : ''}" data-pair="${s}"><img class="coin-icon" src="/img/${BASE_OF[s].toLowerCase()}.svg" alt=""><span class="pair-row-name">${pairDisplayName(s)} <b>${BASE_OF[s]}/USDT</b></span><span class="pair-row-px">${px ? fmtPrice(s, px) : '—'}</span><span class="pair-row-chg ${chg === undefined || chg === null ? '' : (chg >= 0 ? 'num-up' : 'num-down')}">${chg === undefined || chg === null ? '—' : (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%'}</span></button>`;
+        return `<div class="pair-line"><button type="button" class="star${isFav(s) ? ' on' : ''}" data-fav="${s}" aria-label="${isFav(s) ? 'Remove from favorites' : 'Add to favorites'}" aria-pressed="${isFav(s)}">★</button><button type="button" class="pair-row${s === state.symbol ? ' active' : ''}" data-pair="${s}"><img class="coin-icon" src="/img/${BASE_OF[s].toLowerCase()}.svg" alt=""><span class="pair-row-name"><b>${BASE_OF[s]}<small>/USDT</small></b><em>${pairDisplayName(s) !== BASE_OF[s] ? pairDisplayName(s) : ''}</em></span><span class="pair-row-px">${px ? fmtPrice(s, px) : '—'}</span><span class="pair-row-chg ${chg === undefined || chg === null ? '' : (chg >= 0 ? 'num-up' : 'num-down')}">${chg === undefined || chg === null ? '—' : (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%'}</span></button></div>`;
       }).join('');
       if (rows) html += `<h4 class="pair-group">${label}</h4>${rows}`;
     }
@@ -1450,6 +1477,7 @@
     document.querySelectorAll('.lev-btn').forEach((el) => el.classList.toggle('type-on', Number(el.dataset.lev) === lev));
     document.getElementById('fut-lev-range').value = lev;
     document.getElementById('fut-lev-label').textContent = lev + 'x';
+    { const r = document.getElementById('fut-lev-range'); if (r) { r.value = lev; r.style.setProperty('--p', ((lev - 1) / 49 * 100).toFixed(1) + '%'); } }
     updateRisk();
     updateFuturesPreview();
     syncFutFromUsdt(); // leverage changed: qty follows the entered USDT amount
@@ -1652,9 +1680,11 @@
     document.getElementById('fut-base').textContent = BASE_OF[state.symbol];
 
     document.querySelectorAll('.pair-card').forEach((el) => el.addEventListener('click', () => setSymbol(el.dataset.symbol)));
+    const favBtn = document.getElementById('fav-btn');
+    if (favBtn) favBtn.addEventListener('click', () => toggleFav(state.symbol));
     // Tap the pair name in the header -> searchable pair picker.
     const tbMain = document.querySelector('.tickerbar .tb-main');
-    if (tbMain) tbMain.addEventListener('click', () => openPairPicker());
+    if (tbMain) tbMain.addEventListener('click', (e) => { if (e.target.closest('#fav-btn')) return; openPairPicker(); });
     document.querySelectorAll('.tf-btn').forEach((el) => el.addEventListener('click', () => setIntervalTf(el.dataset.tf)));
     document.querySelectorAll('.tab-btn').forEach((el) => el.addEventListener('click', () => setBookTab(el.dataset.tab)));
     document.getElementById('ma-chip').addEventListener('click', () => setMaVisible(!state.showMA));
