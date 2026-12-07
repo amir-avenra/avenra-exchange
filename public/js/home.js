@@ -5,6 +5,7 @@
 // first time it is shown (TradeApp.ensureChart), so Home can be the
 // landing view without a zero-width chart.
 (function () {
+  let trendAll = false; // Home lists the 6 biggest movers; one tap shows every market
   function el(id) { return document.getElementById(id); }
 
   function renderIdentity(account) {
@@ -102,7 +103,10 @@
       const bySym = {};
       for (const r of rows) bySym[r.symbol] = r;
       if (bySym.BTCUSDT) renderMood(Number(bySym.BTCUSDT.priceChangePercent));
-      el('home-trending').innerHTML = SYMBOLS.map((sym) => {
+      const chgOf = (s) => (bySym[s] && Number.isFinite(Number(bySym[s].priceChangePercent)) ? Number(bySym[s].priceChangePercent) : 0);
+      const ordered = SYMBOLS.slice().sort((a, b) => Math.abs(chgOf(b)) - Math.abs(chgOf(a)));
+      const list = trendAll ? ordered : ordered.slice(0, 6);
+      el('home-trending').innerHTML = list.map((sym) => {
         const base = BASE_OF[sym];
         const price = Number(prices[sym] || 0);
         const rawChg = bySym[sym] ? Number(bySym[sym].priceChangePercent) : NaN;
@@ -113,7 +117,8 @@
           <span class="trend-price">${price ? fmtPrice(sym, price) : '—'}</span>
           <span class="trend-chg ${chg != null && chg < 0 ? 'down' : 'up'}">${chg != null ? (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%' : '—'}</span>
         </button>`;
-      }).join('');
+      }).join('') + (SYMBOLS.length > 6 ? `<button class="more-btn" data-trend-more type="button">${trendAll ? 'Show top movers only' : `Show all ${SYMBOLS.length} markets`}</button>` : '');
+      el('home-trending').querySelectorAll('[data-trend-more]').forEach((b) => b.addEventListener('click', () => { trendAll = !trendAll; loadHome(); }));
       el('home-trending').querySelectorAll('.trend-row').forEach((row) => {
         row.addEventListener('click', () => {
           if (window.TradeApp) window.TradeApp.setSymbol(row.dataset.symbol);
