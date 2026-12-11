@@ -8,13 +8,36 @@
   let trendAll = false; // Home lists the 6 biggest movers; one tap shows every market
   function el(id) { return document.getElementById(id); }
 
+  // The user's Telegram identity, straight from the Mini App payload
+  // (initDataUnsafe.user). The server's tg_user has no photo, so the
+  // photo can only come from here — and only when the user's privacy
+  // settings allow it (Bot API 8.0 made photo_url available to Mini
+  // Apps). The photo is only displayed; it is never sent anywhere.
+  // No photo (or a failed load) falls back to the initial letter.
+  function tgUser() {
+    try {
+      const tg = window.Telegram && window.Telegram.WebApp;
+      return (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) || null;
+    } catch { return null; }
+  }
+  function setAvatar(node, photo, letter) {
+    if (!node) return;
+    if (photo) {
+      node.textContent = '';
+      const img = document.createElement('img');
+      img.src = photo; img.alt = ''; img.referrerPolicy = 'no-referrer';
+      img.onerror = () => { node.textContent = letter; };
+      node.appendChild(img);
+    } else node.textContent = letter;
+  }
   function renderIdentity(account) {
     const u = (account && account.tg_user) || {};
-    const letter = ((u.first_name || u.username || 'T') + '').slice(0, 1).toUpperCase();
-    const av = el('profile-avatar');
-    if (av) av.textContent = letter;
-    const big = el('profile-avatar-big');
-    if (big) big.textContent = letter;
+    const tu = tgUser() || {};
+    const first = tu.first_name || u.first_name;
+    const letter = ((first || tu.username || u.username || 'T') + '').slice(0, 1).toUpperCase();
+    const photo = tu.photo_url || null;
+    setAvatar(el('profile-avatar'), photo, letter);
+    setAvatar(el('profile-avatar-big'), photo, letter);
   }
 
   // Time-of-day greeting + the user's name (never hard-coded).
@@ -139,7 +162,8 @@
       ]);
       renderIdentity(account);
       const u = account.tg_user || {};
-      el('profile-name').textContent = u.username ? '@' + u.username : (u.first_name || 'Trader');
+      const tu = tgUser() || {};
+      el('profile-name').textContent = tu.first_name || u.first_name || (u.username ? '@' + u.username : 'Trader');
       el('profile-tgid').textContent = u.id ? String(u.id) : '—';
       el('profile-created').textContent = account.created_at ? new Date(account.created_at).toLocaleDateString() : '—';
       const rows = Object.entries(account.balances || {})
@@ -175,7 +199,7 @@
   function depositSheet() {
     const { back, done } = openSheet(`
       <h4>Deposit USDT</h4>
-      <p>Demo deposit — this is a simulated exchange. The address below is a placeholder; do not send real funds. In this demo your balance is credited by the admin.</p>
+      <p>Demo deposit — this is a simulated exchange. The address below is a placeholder; do not send real funds.</p>
       <div class="rows"><div><span>Network</span><b>TRON (TRC20)</b></div><div><span>Address</span><b style="overflow-wrap:anywhere">${DEMO_DEPOSIT_ADDRESS}</b></div><div><span>Min. deposit</span><b>10 USDT</b></div></div>
       <div class="btns"><button data-x="0">Close</button><button data-x="1" class="accent">Copy address</button></div>`);
     back.addEventListener('click', (e) => {

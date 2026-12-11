@@ -529,7 +529,7 @@
     const y = candleSeries.priceToCoordinate(entry);
     if (y === null) { el.classList.add('hidden'); return; }
     el.classList.remove('hidden');
-    el.classList.toggle('down', pnl < 0);
+    el.classList.toggle('neg', pnl < 0);
     el.style.top = Math.max(0, y - 28) + 'px';
     // One compact line only: direction · USDT PnL. No ROE% and no Liq —
     // the liq price lives on the liq line / edge pill below.
@@ -1663,6 +1663,20 @@
           await refreshBalances();
           await refreshPositions();
           await refreshTrades(); // the close is now a trade: show it in history at once
+          // Show the result card for the position that was just closed,
+          // with its Share button right there. The close response already
+          // carries the full closed position; refetch only if it didn't.
+          if (window.ShareCard) {
+            let closed = data2.position || null;
+            if (!closed) {
+              try {
+                const d = await api('/api/futures/positions');
+                closed = (d.closed || []).find((p) => String(p.id) === String(btn.dataset.closePos)) || null;
+              } catch { /* fall through to the toast below */ }
+            }
+            if (closed) window.ShareCard.open(closed);
+            else toast('Closed, but the result card could not be opened', 'err');
+          }
         } catch (err) { toast(err.message, 'err'); }
       }));
     } catch { /* ignore transient */ }

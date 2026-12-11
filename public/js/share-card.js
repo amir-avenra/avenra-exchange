@@ -5,6 +5,21 @@
 // Privacy by default: the card shows pair, side, leverage, entry/exit and the
 // return on margin (%) — NOT the user's id or balance. The USDT amount is
 // shown only if the user switches "Show amount" on.
+//
+// How sharing works (in order):
+//   1. The system share sheet via navigator.share({files}) — works on
+//      Android WebView, desktop browsers and iOS Safari.
+//   2. Telegram has a native share (Bot API 8.0 WebApp.shareMessage), but
+//      it only shares a message the bot prepared server-side
+//      (savePreparedInlineMessage): a photo already on Telegram's servers
+//      or at a public URL. This card is drawn on a canvas in the browser
+//      and uploaded nowhere, so that path does not fit without a server
+//      round-trip that would break the privacy above.
+//   3. Inside Telegram's WebView, the picture opens full-screen instead:
+//      a long-press brings up the native image menu (save / share), which
+//      is how images are shared from a WebView.
+// Every tap on Share produces visible feedback — a share sheet, the
+// full-screen picture, or a toast. It never silently does nothing.
 (function () {
   const W = 1080;
   const GREEN = '#19e39a';
@@ -154,11 +169,24 @@
     const onKey = (e) => { if (e.key === 'Escape') done(); };
 
     const toBlob = () => new Promise((res) => canvas.toBlob(res, 'image/png'));
+    // Full-screen picture viewer: the path that visibly works inside
+    // Telegram's WebView. The native image menu on a long-press lets the
+    // user save or share the picture; a tap anywhere closes the viewer.
+    function openViewer() {
+      const view = document.createElement('div');
+      view.className = 'img-viewer';
+      view.innerHTML = `<img alt="Result card"><p>Long-press the picture to save or share it · tap to close</p>`;
+      view.querySelector('img').src = img.src;
+      view.addEventListener('click', () => view.remove());
+      document.body.appendChild(view);
+    }
     async function share() {
       const blob = await toBlob();
       if (!blob) return toast('Could not create the picture', 'err');
       const name = `avenra-${d.symbol.toLowerCase()}-${Date.now()}.png`;
       const file = new File([blob], name, { type: 'image/png' });
+      // 1. The system share sheet. Telegram's WebView usually has no
+      // file-sharing support, so this normally falls through there.
       try {
         if (navigator.canShare && navigator.canShare({ files: [file] })) {
           await navigator.share({ files: [file], text: `${d.symbol.replace('USDT', '/USDT')} ${d.side} ${d.leverage}x on AVENRA` });
@@ -167,8 +195,15 @@
       } catch (err) {
         if (err && err.name === 'AbortError') return; // user closed the share dialog
       }
-      // Fallback (Telegram WebView and desktop often cannot share files):
-      // download, and tell the user how to save from the preview.
+      // 2. Inside Telegram's WebView, open the picture full-screen: a
+      // long-press on it brings up the native menu to save or share it.
+      const tg = window.Telegram && window.Telegram.WebApp;
+      if (tg) {
+        openViewer();
+        toast('Long-press the picture to save or share it');
+        return;
+      }
+      // 3. Outside Telegram a plain download works.
       try {
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob); a.download = name;
@@ -187,6 +222,9 @@
       if (b.dataset.x === 'share') share();
     });
     back.querySelector('#share-amt').addEventListener('change', (e) => { showAmount = e.target.checked; render(); });
+    // Tapping the preview opens it full-screen (long-press there to save/share).
+    img.style.cursor = 'zoom-in';
+    img.addEventListener('click', openViewer);
     document.addEventListener('keydown', onKey);
     document.body.appendChild(back);
     // draw after fonts are ready so the card uses Inter, not a fallback
