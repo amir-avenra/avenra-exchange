@@ -569,6 +569,9 @@
       });
     };
     for (const t of state.recentTrades || []) {
+      // Markers are for the chart's pair only: history now holds all
+      // pairs, so skip the others here.
+      if (t.symbol !== state.symbol) continue;
       const ts = Math.floor(new Date(t.created_at).getTime() / 1000);
       if (!Number.isFinite(ts)) continue;
       add(ts, t.side, t.price);
@@ -1686,17 +1689,20 @@
 
   async function refreshTrades() {
     try {
-      // Markers use up to 100 fills (entries + exits); the history table
-      // below still shows only the newest 20 rows.
-      const data = await api(`/api/trades?symbol=${state.symbol}&limit=100`);
+      // History shows ALL pairs, newest first. The DB keeps every
+      // trade; the old code fetched only the current pair, so trades
+      // on other pairs were invisible even though they were stored.
+      // Markers still need only this pair's fills, so
+      // refreshTradeMarkers() filters by symbol itself.
+      const data = await api('/api/trades?limit=100');
       state.recentTrades = data.trades || [];
       refreshTradeMarkers();
       const el = document.getElementById('trade-history-body');
       if (!data.trades.length) {
-        el.innerHTML = `<tr><td colspan="6" class="empty">No trades yet</td></tr>`;
+        el.innerHTML = `<tr><td colspan="7" class="empty">No trades yet</td></tr>`;
         return;
       }
-      el.innerHTML = data.trades.slice(0, 20).map((t) => {
+      el.innerHTML = data.trades.slice(0, 50).map((t) => {
         // PnL is only stored for futures closes / liquidations (the
         // position's realized PnL, net of the close fee). Spot fills have
         // no PnL — show a dash instead of a misleading zero.
@@ -1706,6 +1712,7 @@
         const pnlCls = pnl == null ? '' : (pnl >= 0 ? 'num-up' : 'num-down');
         return `<tr>
         <td>${new Date(t.created_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</td>
+        <td>${t.symbol.replace('USDT', '/USDT')}</td>
         <td class="${t.side === 'buy' ? 'num-up' : 'num-down'}">${t.side.toUpperCase()}</td>
         <td>${fmtPrice(t.symbol, t.price)}</td>
         <td>${fmtQty(t.symbol, t.qty)}</td>

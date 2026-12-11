@@ -7,17 +7,28 @@
 // shown only if the user switches "Show amount" on.
 //
 // How sharing works (in order):
-//   1. The system share sheet via navigator.share({files}) — works on
-//      Android WebView, desktop browsers and iOS Safari.
-//   2. Telegram has a native share (Bot API 8.0 WebApp.shareMessage), but
-//      it only shares a message the bot prepared server-side
-//      (savePreparedInlineMessage): a photo already on Telegram's servers
-//      or at a public URL. This card is drawn on a canvas in the browser
-//      and uploaded nowhere, so that path does not fit without a server
-//      round-trip that would break the privacy above.
-//   3. Inside Telegram's WebView, the picture opens full-screen instead:
-//      a long-press brings up the native image menu (save / share), which
-//      is how images are shared from a WebView.
+//   1. The system share sheet via navigator.share({files}), called
+//      DIRECTLY whenever the function exists — never gated on
+//      navigator.canShare({files}), which wrongly returns false in
+//      several environments where share() works (e.g. cross-origin
+//      iframes, where the web-share permission policy makes canShare
+//      lie). The call stays inside the tap gesture: the only await
+//      before it is toBlob(), which is fast.
+//   2. No share API here: Android System WebView does not implement
+//      the Web Share API at all (MDN compatibility: "WebView Android:
+//      No"), so inside Telegram's Android WebView navigator.share is
+//      undefined and the OS share sheet cannot be opened from the page
+//      — only Telegram could add it. The picture then opens
+//      full-screen instead: a long-press brings up the native image
+//      menu (save / share).
+//   3. Telegram has its own share (Bot API 8.0 WebApp.shareMessage),
+//      but it only shares a message the bot prepared server-side
+//      (savePreparedInlineMessage): a photo already on Telegram's
+//      servers or at a public URL. This card is drawn on a canvas in
+//      the browser and uploaded nowhere, so that path does not fit
+//      without a server round-trip that would break the privacy above
+//      — and it only shares into Telegram chats, never the OS sheet
+//      with WhatsApp and other apps. Not implemented.
 // Every tap on Share produces visible feedback — a share sheet, the
 // full-screen picture, or a toast. It never silently does nothing.
 (function () {
@@ -185,22 +196,27 @@
       if (!blob) return toast('Could not create the picture', 'err');
       const name = `avenra-${d.symbol.toLowerCase()}-${Date.now()}.png`;
       const file = new File([blob], name, { type: 'image/png' });
-      // 1. The system share sheet. Telegram's WebView usually has no
-      // file-sharing support, so this normally falls through there.
-      try {
-        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      // 1. The system share sheet, attempted directly: do NOT gate on
+      // navigator.canShare({files}) — it wrongly returns false in
+      // environments where share() works. AbortError means the user
+      // dismissed the sheet: silent, no fallback. Any other error
+      // falls through to the viewer below.
+      if (typeof navigator.share === 'function') {
+        try {
           await navigator.share({ files: [file], text: `${d.symbol.replace('USDT', '/USDT')} ${d.side} ${d.leverage}x on AVENRA` });
           return;
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
         }
-      } catch (err) {
-        if (err && err.name === 'AbortError') return; // user closed the share dialog
       }
-      // 2. Inside Telegram's WebView, open the picture full-screen: a
-      // long-press on it brings up the native menu to save or share it.
+      // 2. No share API here (Telegram's Android WebView has none — the
+      // Web Share API is not implemented in Android System WebView).
+      // Open the picture full-screen: a long-press on it brings up the
+      // native menu to save or share it.
       const tg = window.Telegram && window.Telegram.WebApp;
       if (tg) {
         openViewer();
-        toast('Long-press the picture to save or share it');
+        toast("Sharing isn't available inside Telegram — long-press the picture to save or share it");
         return;
       }
       // 3. Outside Telegram a plain download works.
