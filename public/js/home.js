@@ -13,26 +13,56 @@
   // photo can only come from here — and only when the user's privacy
   // settings allow it (Bot API 8.0 made photo_url available to Mini
   // Apps). The photo is only displayed; it is never sent anywhere.
-  // No photo (or a failed load) falls back to the initial letter.
-  // photo_url is unreliable, though — it often comes back empty even for
-  // public photos — so when it is absent (or the image fails to load)
-  // the server is asked instead (GET /api/avatar: the bot fetches the
+  //
+  // How the CASINO does it (and what was wrong here): the casino's
+  // profile uses photo_url directly, and its CSP allows every Telegram
+  // photo host (t.me + *.telegram.org + *.cdn-telegram.org — see casino
+  // src/security.js). The exchange CSP allowed only t.me, so a photo_url
+  // served from a Telegram CDN host was blocked and the image fell back
+  // to the initial. The CSP now matches the casino's list (server.js
+  // img-src). The server copy (GET /api/avatar: the bot fetches the
   // profile photo with its token and serves the bytes; see src/bot.js
-  // getUserAvatar). Fetched at most once a minute and cached in memory;
-  // a miss keeps the initial. Note the CSP must allow https://t.me
-  // (server.js img-src): photo_url points at t.me userpics, and without
-  // it the image is blocked and onerror fires even for a good URL.
-  let avatarServer = null;
-  let avatarServerAt = 0;
+  // getUserAvatar) stays the fallback, but it is now fetched
+  // proactively at load — like the casino fetches at login — instead of
+  // only when photo_url is already known to be missing. The old code had
+  // two more traps: (1) both avatars' onerror handlers raced on one
+  // throttled fetch, so only the first got the photo; (2) one transient
+  // failure hid the photo for the whole session. Both are fixed:
+  // concurrent callers share one in-flight request, a confirmed "no
+  // photo" (404) is cached for 60s, and a transient failure retries
+  // once after 20s (at most 2 retries per session).
+  let avatarServer = null;        // data URL from GET /api/avatar, once loaded
+  let avatarServerPromise = null; // in-flight fetch, shared by both avatars
+  let avatarServerMissAt = 0;     // last 404 ("no photo") — don't re-ask for 60s
+  let avatarServerFailAt = 0;     // last transient failure — don't re-ask for 15s
+  let avatarRetryTimer = null;    // scheduled retry after a transient failure
+  let avatarRetries = 0;          // retries scheduled this session (max 2)
+  let lastAccount = null;         // for the scheduled retry re-render
   function fetchServerAvatar() {
-    const now = Date.now();
     if (avatarServer) return Promise.resolve(avatarServer);
-    if (now - avatarServerAt < 60000) return Promise.resolve(null); // tried recently, don't hammer
-    avatarServerAt = now;
-    return api('/api/avatar').then((data) => {
+    if (avatarServerPromise) return avatarServerPromise;
+    const now = Date.now();
+    if (now - avatarServerMissAt < 60000) return Promise.resolve(null); // confirmed no photo
+    if (now - avatarServerFailAt < 15000) return Promise.resolve(null); // failed recently, retry is scheduled
+    avatarServerPromise = api('/api/avatar').then((data) => {
       avatarServer = (data && data.data_url) || null;
+      if (!avatarServer) avatarServerMissAt = Date.now(); // empty answer = no photo
       return avatarServer;
-    }).catch(() => null);
+    }).catch(() => {
+      // Transient failure (502/429/network): NOT a "no photo" — retry
+      // once after 20s so a single hiccup can't hide the photo for the
+      // whole session. Capped so a dead server can't retry forever.
+      avatarServerFailAt = Date.now();
+      if (!avatarRetryTimer && lastAccount && avatarRetries < 2) {
+        avatarRetries += 1;
+        avatarRetryTimer = setTimeout(() => {
+          avatarRetryTimer = null;
+          renderIdentity(lastAccount);
+        }, 20000);
+      }
+      return null;
+    }).finally(() => { avatarServerPromise = null; });
+    return avatarServerPromise;
   }
   function tgUser() {
     try {
@@ -49,7 +79,7 @@
     if (photo) {
       node.textContent = '';
       const img = document.createElement('img');
-      img.src = photo; img.alt = ''; img.referrerPolicy = 'no-referrer';
+      img.src = photo; img.alt = '';
       img.onerror = () => {
         if (allowServerFallback) {
           fetchServerAvatar().then((srv) => {
@@ -62,15 +92,21 @@
     } else node.textContent = letter;
   }
   function renderIdentity(account) {
+    lastAccount = account;
     const u = (account && account.tg_user) || {};
     const tu = tgUser() || {};
     const first = tu.first_name || u.first_name;
     const letter = ((first || tu.username || u.username || 'T') + '').slice(0, 1).toUpperCase();
     const photo = tu.photo_url || avatarServer;
-    // A photo_url (t.me) may fail to load; the server copy is the
-    // fallback. A server photo (data URL) has no further fallback.
+    // A photo_url (any Telegram host — the CSP allows them all now) may
+    // still fail to load; the server copy is the fallback. A server photo
+    // (data URL) has no further fallback.
     setAvatar(el('profile-avatar'), photo, letter, !avatarServer && !!tu.photo_url);
     setAvatar(el('profile-avatar-big'), photo, letter, !avatarServer && !!tu.photo_url);
+    // Pre-warm the server copy (like the casino fetches at login) so it
+    // is already cached if the photo_url image fails; the apply step
+    // below only runs when there is no photo_url at all.
+    fetchServerAvatar();
     if (!photo) {
       fetchServerAvatar().then((srv) => {
         if (!srv) return;

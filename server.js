@@ -62,7 +62,7 @@ function securityHeaders(req, res, next) {
     "default-src 'self'",
     "script-src 'self' https://telegram.org",
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: https://t.me", // t.me: Telegram profile photos (initData photo_url points at t.me userpics)
+    "img-src 'self' data: blob: https://t.me https://telegram.org https://*.telegram.org https://cdn-telegram.org https://*.cdn-telegram.org", // Telegram profile photos: photo_url may be served from t.me userpics or Telegram's CDN hosts — same list as the casino (src/security.js), plus the bare telegram.org / cdn-telegram.org domains, which a "*.host" entry does NOT cover. The old list allowed only t.me, so a photo_url on a Telegram CDN host was blocked and the avatar fell back to the initial.
     "font-src 'self'",
     "connect-src 'self' wss://stream.binance.com:9443 wss://data-stream.binance.vision",
     "frame-ancestors https://web.telegram.org https://*.telegram.org https://telegram.org",
