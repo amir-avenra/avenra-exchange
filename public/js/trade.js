@@ -323,7 +323,7 @@
       return v.length ? v[v.length - 1] : null;
     };
     const chg = last.open ? ((last.close - last.open) / last.open) * 100 : 0;
-    const dateStr = new Date(last.time * 1000).toLocaleString('en-US', {
+    const dateStr = new Date(last.time * 1000).toLocaleString(I18n.loc('en-US'), {
       month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
     });
     const ma5 = maVal(5), ma10 = maVal(10), ma30 = maVal(30);
@@ -507,7 +507,7 @@
     // edge (behind the volume bars / cut-off axis label) is not visible.
     if (y !== null && y >= 12 && y <= h - 12) { pill.classList.add('hidden'); return; }
     pill.classList.remove('hidden');
-    pill.textContent = `${liq < mark ? '▼' : '▲'} Liq ${fmtPrice(pos.symbol, liq)}`;
+    pill.textContent = `${liq < mark ? '▼' : '▲'} ${I18n.t('Liq')} ${fmtPrice(pos.symbol, liq)}`;
     // Pinned to the bottom/top edge of the MAIN chart (the panel also holds
     // the MACD pane below, so bottom is computed from the chart height).
     pill.style.top = liq < mark ? Math.max(0, h - 26) + 'px' : '4px';
@@ -967,6 +967,7 @@
     const symEl = document.getElementById('pair-symbol');
     if (symEl) symEl.textContent = sym.replace('USDT', '/USDT');
     renderFavBtn();
+    document.dispatchEvent(new CustomEvent('ex:pair'));
     const iconEl = document.getElementById('pair-icon');
     if (iconEl) iconEl.src = '/img/' + BASE_OF[sym].toLowerCase() + '.svg';
     const priceEl = document.getElementById('pair-price');
@@ -1042,11 +1043,37 @@
   }
   let favs = loadFavs();
   function isFav(sym) { return favs.includes(sym); }
+  function saveFavsLocal() {
+    try { localStorage.setItem(FAV_KEY, JSON.stringify(favs)); } catch { /* private mode: lasts until reload */ }
+  }
+  let favSaveTimer = null;
+  function pushFavs() {
+    clearTimeout(favSaveTimer);
+    favSaveTimer = setTimeout(() => {
+      api('/api/prefs/favorites', { method: 'POST', body: JSON.stringify({ favorites: favs }) })
+        .catch(() => toast('Could not sync favorites. They are saved on this device.', 'err'));
+    }, 400);
+  }
   function toggleFav(sym) {
     favs = isFav(sym) ? favs.filter((x) => x !== sym) : [...favs, sym];
-    try { localStorage.setItem(FAV_KEY, JSON.stringify(favs)); } catch { /* private mode: lasts until reload */ }
+    saveFavsLocal();
+    pushFavs();
     renderFavBtn();
     renderPairList();
+  }
+  // The server copy is the source of truth so favorites follow the user to
+  // every device. First run after the update: if the server list is empty but
+  // this device has favorites, upload them once instead of losing them.
+  async function syncFavs() {
+    try {
+      const prefs = await api('/api/prefs');
+      const remote = (prefs.favorites || []).filter((x) => SYMBOLS.includes(x));
+      if (!remote.length && favs.length) { pushFavs(); return; }
+      favs = remote;
+      saveFavsLocal();
+      renderFavBtn();
+      if (pairPickerEl) renderPairList();
+    } catch { /* offline: keep the local copy */ }
   }
   function renderFavBtn() {
     const b = document.getElementById('fav-btn');
@@ -1261,17 +1288,17 @@
     const total = qty * price;
     const fee = 0; // KCEX spot fee is 0%
     const totalEl = document.getElementById('spot-total');
-    if (totalEl) totalEl.textContent = price ? `${fmtUsd(total)}  ·  Fee ${fmtUsd(fee)}` : '—';
+    if (totalEl) totalEl.textContent = price ? `${fmtUsd(total)}  ·  ${I18n.t('Fee')} ${fmtUsd(fee)}` : '—';
     {
       const need = state.spotSide === 'buy' ? total : qty;
       const have = state.spotSide === 'buy' ? availUsdt : availBase;
       const unit = state.spotSide === 'buy' ? 'USDT' : base;
-      if (!qty) setHint('spot-hint', '', state.spotSide === 'buy' ? `You have <b>${fmtNum(availUsdt, 2)} USDT</b> to spend.` : `You have <b>${fmtNum(availBase)} ${base}</b> to sell.`);
-      else if (state.spotSide === 'buy' && price && total < 1) setHint('spot-hint', 'warn', 'The minimum buy is <b>1 USDT</b>.');
-      else if (need > have + 1e-9) setHint('spot-hint', 'bad', `Not enough ${unit}. You have <b>${fmtNum(have, state.spotSide === 'buy' ? 2 : 6)}</b>, this needs <b>${fmtNum(need, state.spotSide === 'buy' ? 2 : 6)}</b>.`);
+      if (!qty) setHint('spot-hint', '', state.spotSide === 'buy' ? I18n.t('You have <b>{v} USDT</b> to spend.', { v: fmtNum(availUsdt, 2) }) : I18n.t('You have <b>{v} {b}</b> to sell.', { v: fmtNum(availBase), b: base }));
+      else if (state.spotSide === 'buy' && price && total < 1) setHint('spot-hint', 'warn', I18n.t('The minimum buy is <b>1 USDT</b>.'));
+      else if (need > have + 1e-9) setHint('spot-hint', 'bad', I18n.t('Not enough {u}. You have <b>{h}</b>, this needs <b>{n}</b>.', { u: unit, h: fmtNum(have, state.spotSide === 'buy' ? 2 : 6), n: fmtNum(need, state.spotSide === 'buy' ? 2 : 6) }));
       else if (price) setHint('spot-hint', 'good', state.spotSide === 'buy'
-        ? `You will receive about <b>${fmtNum(qty, 6)} ${base}</b> for <b>${fmtUsd(total)}</b>.`
-        : `You will receive about <b>${fmtUsd(total)}</b> for <b>${fmtNum(qty, 6)} ${base}</b>.`);
+        ? I18n.t('You will receive about <b>{q} {b}</b> for <b>{t}</b>.', { q: fmtNum(qty, 6), b: base, t: fmtUsd(total) })
+        : I18n.t('You will receive about <b>{t}</b> for <b>{q} {b}</b>.', { q: fmtNum(qty, 6), b: base, t: fmtUsd(total) }));
       else setHint('spot-hint', '', '');
     }
     const btn = document.getElementById('spot-submit');
@@ -1324,6 +1351,33 @@
     syncSpotFromQty(); // price basis changed: USDT amount follows the qty
   }
 
+  // One plain sentence at the top of the order confirmation, so the user can
+  // check the order without reading the table.
+  function spotSentence(isBuy, qty, refPx) {
+    const b = BASE_OF[state.symbol];
+    const q = `${fmtQty(state.symbol, qty)} ${b}`;
+    const usd = refPx ? fmtUsd(Number(qty) * refPx) : null;
+    if (state.spotType === 'limit') {
+      const at = refPx ? fmtPrice(state.symbol, refPx) : '—';
+      return isBuy
+        ? I18n.t('You will buy {q} only if the price falls to {at} or lower. {c} is held until it fills or you cancel.', { q, at: '$' + at, c: usd || I18n.t('The cost') })
+        : I18n.t('You will sell {q} only if the price rises to {at} or higher. The {b} is held until it fills or you cancel.', { q, at: '$' + at, b });
+    }
+    return isBuy
+      ? I18n.t('You buy {q} at the market price, about {c}.', { q, c: usd || I18n.t('the current price') })
+      : I18n.t('You sell {q} at the market price and receive about {c}.', { q, c: usd || I18n.t('the current value') });
+  }
+  function futuresSentence(long, margin, liq, mark) {
+    const b = BASE_OF[state.symbol];
+    const m = margin ? fmtUsd(margin) : I18n.t('your');
+    const lead = I18n.t(long ? 'You open a {x} long on {b} with {m} margin.' : 'You open a {x} short on {b} with {m} margin.', { x: state.leverage + 'x', b, m });
+    if (!liq) return lead;
+    const away = mark ? Math.abs((liq - mark) / mark * 100).toFixed(1) : null;
+    const tail = I18n.t(long ? 'If the price falls to about {l}{a}, the position is liquidated and you lose the margin.' : 'If the price rises to about {l}{a}, the position is liquidated and you lose the margin.',
+      { l: '$' + fmtPrice(state.symbol, liq), a: away ? I18n.t(' ({p}% away)', { p: away }) : '' });
+    return lead + ' ' + tail;
+  }
+
   async function submitSpot() {
     const qty = document.getElementById('spot-qty').value.trim();
     const price = document.getElementById('spot-price').value.trim();
@@ -1334,6 +1388,7 @@
     const refPx = state.spotType === 'limit' ? Number(price) : spotPriceNow();
     if (window.Polish && !(await window.Polish.confirmOrder({
       title: `${isBuy ? 'Buy' : 'Sell'} ${BASE_OF[state.symbol]}`,
+      summary: spotSentence(isBuy, qty, refPx),
       rows: [
         ['Pair', state.symbol.replace('USDT', '/USDT')],
         ['Type', state.spotType === 'limit' ? 'Limit' : 'Market'],
@@ -1401,10 +1456,10 @@
     {
       const avail = Number(state.balances.USDT || 0);
       const long = state.futSide === 'long';
-      if (!qty) setHint('fut-hint', '', `You have <b>${fmtNum(avail, 2)} USDT</b> available as margin.`);
-      else if (total < 1) setHint('fut-hint', 'warn', 'The minimum is <b>1 USDT</b> of margin + fee.');
-      else if (total > avail + 1e-9) setHint('fut-hint', 'bad', `Not enough margin. This needs <b>${fmtUsd(total)}</b>, you have <b>${fmtUsd(avail)}</b>.`);
-      else setHint('fut-hint', 'good', `${long ? 'Profits if' : 'Profits if'} ${base} goes <b>${long ? 'up' : 'down'}</b>. Exposure <b>${fmtUsd(qty * mark)}</b> for <b>${fmtUsd(total)}</b>. Liquidation near <b>${liq ? fmtPrice(state.symbol, liq) : '—'}</b>.`);
+      if (!qty) setHint('fut-hint', '', I18n.t('You have <b>{v} USDT</b> available as margin.', { v: fmtNum(avail, 2) }));
+      else if (total < 1) setHint('fut-hint', 'warn', I18n.t('The minimum is <b>1 USDT</b> of margin + fee.'));
+      else if (total > avail + 1e-9) setHint('fut-hint', 'bad', I18n.t('Not enough margin. This needs <b>{n}</b>, you have <b>{h}</b>.', { n: fmtUsd(total), h: fmtUsd(avail) }));
+      else setHint('fut-hint', 'good', I18n.t(long ? 'Profits if {b} goes <b>up</b>. Exposure <b>{e}</b> for <b>{c}</b>. Liquidation near <b>{l}</b>.' : 'Profits if {b} goes <b>down</b>. Exposure <b>{e}</b> for <b>{c}</b>. Liquidation near <b>{l}</b>.', { b: base, e: fmtUsd(qty * mark), c: fmtUsd(total), l: liq ? fmtPrice(state.symbol, liq) : '—' }));
     }
     const btn = document.getElementById('fut-submit');
     if (btn) {
@@ -1451,7 +1506,7 @@
     usdtEl.value = amount > 0 ? amount.toFixed(2) : '';
     document.querySelectorAll('[data-fut-pct]').forEach((el) => el.classList.toggle('type-on', Number(el.dataset.futPct) === Math.round(pct * 100)));
     const infoEl = document.getElementById('fut-pct-info');
-    if (infoEl) infoEl.textContent = amount > 0 ? `${Math.round(pct * 100)}% of available = ${fmtUsd(amount)}` : '';
+    if (infoEl) infoEl.textContent = amount > 0 ? I18n.t('{p}% of available = {a}', { p: Math.round(pct * 100), a: fmtUsd(amount) }) : '';
     syncFutFromUsdt();
   }
 
@@ -1510,6 +1565,7 @@
       const long = state.futSide === 'long';
       if (window.Polish && !(await window.Polish.confirmOrder({
         title: `Open ${long ? 'Long' : 'Short'} ${BASE_OF[state.symbol]} ${state.leverage}x`,
+        summary: futuresSentence(long, margin, liq, mark),
         text: state.leverage >= 20 ? 'High leverage: a small price move can liquidate this position.' : '',
         rows: [
           ['Pair', state.symbol.replace('USDT', '/USDT')],
@@ -1711,7 +1767,7 @@
           : `${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}`;
         const pnlCls = pnl == null ? '' : (pnl >= 0 ? 'num-up' : 'num-down');
         return `<tr>
-        <td>${new Date(t.created_at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</td>
+        <td>${new Date(t.created_at).toLocaleTimeString(I18n.loc('en-GB'), { hour: '2-digit', minute: '2-digit' })}</td>
         <td>${t.symbol.replace('USDT', '/USDT')}</td>
         <td class="${t.side === 'buy' ? 'num-up' : 'num-down'}">${t.side.toUpperCase()}</td>
         <td>${fmtPrice(t.symbol, t.price)}</td>
@@ -1742,7 +1798,7 @@
     if (favBtn) favBtn.addEventListener('click', () => toggleFav(state.symbol));
     // Tap the pair name in the header -> searchable pair picker.
     const tbMain = document.querySelector('.tickerbar .tb-main');
-    if (tbMain) tbMain.addEventListener('click', (e) => { if (e.target.closest('#fav-btn')) return; openPairPicker(); });
+    if (tbMain) tbMain.addEventListener('click', (e) => { if (e.target.closest('#fav-btn, #alert-btn')) return; openPairPicker(); });
     document.querySelectorAll('.tf-btn').forEach((el) => el.addEventListener('click', () => setIntervalTf(el.dataset.tf)));
     document.querySelectorAll('.tab-btn').forEach((el) => el.addEventListener('click', () => setBookTab(el.dataset.tab)));
     document.getElementById('ma-chip').addEventListener('click', () => setMaVisible(!state.showMA));
@@ -1831,7 +1887,8 @@
 
   // Public handle for the Home/Profile views: open Trade, switch the
   // pair, and build the chart on first use.
-  window.TradeApp = { setMode, setSymbol, ensureChart, getMode: () => state.mode };
+  window.TradeApp = { setMode, setSymbol, ensureChart, getMode: () => state.mode, getSymbol: () => state.symbol, getPrice: () => state.lastPrice };
+  syncFavs();
 
   // Spot and Futures are two tabs over ONE view. app.js shows/hides the
   // DOM; this tells the view which mode it is in.

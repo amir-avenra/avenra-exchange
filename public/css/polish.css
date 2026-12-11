@@ -160,3 +160,27 @@ table tbody tr:hover { background: rgba(var(--fg),.025); }
 .led-amt { text-align: right; }
 .pos-nums { grid-template-columns: repeat(3, 1fr); }
 .pos-head { margin-bottom: 8px; }
+
+/* v3.4: plain-language order summary, bell button, price-alert sheet */
+.sheet p.sum { color: var(--text); font-size: 14px; font-weight: 600; line-height: 1.5; padding: 10px 12px; margin: 0 0 12px; border-radius: 12px; background: rgba(var(--fg), .05); border: 1px solid var(--border-soft); }
+.bell-btn { position: relative; display: inline-grid; place-items: center; }
+.bell-btn.has { color: var(--accent, #19e39a); }
+.bell-dot { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent, #19e39a); box-shadow: 0 0 0 2px var(--bg, #050507); }
+.bell-dot[hidden] { display: none; }
+.al-now { display: flex; justify-content: space-between; align-items: baseline; margin: 0 0 10px; font-size: 13px; color: var(--muted); }
+.al-now b { color: var(--text); font-size: 18px; font-variant-numeric: tabular-nums; }
+.al-field { display: flex; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel-2); padding: 0 12px; }
+.al-field:focus-within { border-color: var(--accent, #19e39a); }
+.al-field input { flex: 1; min-width: 0; border: 0; background: none; color: var(--text); font-size: 16px; padding: 12px 0; outline: none; font-variant-numeric: tabular-nums; }
+.al-field span { color: var(--muted); font-size: 12px; }
+.al-chips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 8px 0 8px; }
+.al-chips button { padding: 8px 0; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font-size: 12px; font-weight: 700; }
+.al-hint { min-height: 18px; margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+.al-hint.err { color: var(--red, #ff5470); }
+.al-list { margin: 14px 0 0; max-height: 28vh; overflow: auto; }
+.al-list h5 { margin: 0 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.al-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border-soft); font-size: 13px; }
+.al-row:last-child { border-bottom: 0; }
+.al-row small { display: block; color: var(--muted); font-size: 11px; margin-top: 1px; }
+.al-row .x { border: 0; background: none; color: var(--muted); font-size: 12px; padding: 6px 8px; border-radius: 8px; }
+.al-row.done b { color: var(--muted); }

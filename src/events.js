@@ -12,6 +12,7 @@
 // never break the trade.
 const bot = require('./bot');
 const alerts = require('./alerts');
+const notify = require('./notify');
 const events = [];
 let seq = 0;
 const MAX_EVENTS = 200;
@@ -54,6 +55,7 @@ function push(type, data) {
   events.push(ev);
   if (events.length > MAX_EVENTS) events.shift();
   alerts.onTrade(ev); // automatic admin alerts (big win, liquidation burst, ...)
+  try { notify.onTrade(ev); } catch { /* user notice is best-effort */ }
   // Report to admins as a Telegram message (fire-and-forget; never throws).
   try {
     const p = bot.notifyTrade(ev);

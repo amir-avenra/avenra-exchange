@@ -9,6 +9,7 @@ const { getStore } = require('./src/db');
 const prices = require('./src/prices');
 const engine = require('./src/engine');
 const alerts = require('./src/alerts');
+const notify = require('./src/notify');
 const { createRouter } = require('./src/routes');
 const { avatarRouter } = require('./src/avatars');
 const { startBot } = require('./src/bot');
@@ -148,6 +149,7 @@ function startServer(store) {
       await prices.refresh();
       await engine.run(store, prices);
       await alerts.tick({ prices, store });
+      await notify.tick({ prices, store });
     } catch (err) {
       console.error('[engine]', err.message);
     } finally {

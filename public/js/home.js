@@ -78,13 +78,13 @@
   // allowServerFallback: when the photo is a Telegram photo_url and the
   // image fails to load (blocked URL, dead link), try the server copy
   // once before giving up to the initial. Never set for a server photo
-  // itself — a failed cached URL has nothing left to fall back to.
+  // itself — a failed data URL has nothing left to fall back to.
   function setAvatar(node, photo, letter, allowServerFallback) {
     if (!node) return;
     if (photo) {
       node.textContent = '';
       const img = document.createElement('img');
-      img.src = photo; img.alt = '';
+      img.src = photo; img.alt = ''; img.referrerPolicy = 'no-referrer';
       img.onerror = () => {
         if (allowServerFallback) {
           fetchServerAvatar().then((srv) => {
@@ -251,7 +251,7 @@
       const tu = tgUser() || {};
       el('profile-name').textContent = tu.first_name || u.first_name || (u.username ? '@' + u.username : 'Trader');
       el('profile-tgid').textContent = u.id ? String(u.id) : '—';
-      el('profile-created').textContent = account.created_at ? new Date(account.created_at).toLocaleDateString() : '—';
+      el('profile-created').textContent = account.created_at ? new Date(account.created_at).toLocaleDateString(I18n.loc(undefined)) : '—';
       const rows = Object.entries(account.balances || {})
         .map(([asset, amount]) => `<div class="kv"><span>${asset}</span><b>${fmtNum(amount, asset === 'USDT' ? 2 : 6)}</b></div>`)
         .join('');

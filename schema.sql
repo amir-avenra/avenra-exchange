@@ -142,3 +142,27 @@ CREATE INDEX IF NOT EXISTS idx_user_meta_tags ON user_meta USING GIN (tags);
 
 -- ---- v3.3: exit price on closed positions (for the share card) -------------------
 ALTER TABLE futures_positions ADD COLUMN IF NOT EXISTS close_price NUMERIC(36,18);
+
+-- ---- v3.4: server-side preferences (favorites, notification toggles) + price alerts ----
+CREATE TABLE IF NOT EXISTS user_prefs (
+  uid        TEXT PRIMARY KEY REFERENCES accounts(uid) ON DELETE CASCADE,
+  favorites  TEXT[] NOT NULL DEFAULT '{}',
+  notify     JSONB  NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS price_alerts (
+  id              BIGSERIAL PRIMARY KEY,
+  uid             TEXT NOT NULL REFERENCES accounts(uid) ON DELETE CASCADE,
+  symbol          TEXT NOT NULL,
+  direction       TEXT NOT NULL CHECK (direction IN ('above','below')),
+  price           NUMERIC(36,18) NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','triggered','cancelled')),
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  triggered_at    TIMESTAMPTZ,
+  triggered_price NUMERIC(36,18)
+);
+CREATE INDEX IF NOT EXISTS idx_price_alerts_active ON price_alerts (status, symbol) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_price_alerts_uid ON price_alerts (uid, id DESC);
+
+-- ---- v3.5: language of Telegram messages sent to the user ('en' | 'fa') ----
+ALTER TABLE user_prefs ADD COLUMN IF NOT EXISTS lang TEXT NOT NULL DEFAULT 'en';

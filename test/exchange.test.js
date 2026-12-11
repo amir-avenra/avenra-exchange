@@ -854,5 +854,126 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
   });
   fs.rmSync(AVATAR_CACHE_TMP, { recursive: true, force: true });
 
+  await t('v3.4: server favorites, notify toggles, price alerts (validation, one-shot, limit)', async () => {
+    const { store, prices, router } = await setup();
+    let r = await call(router, 'GET', '/prefs', { id: 1 });
+    assert.deepStrictEqual(r.body.favorites, []);
+    assert.strictEqual(r.body.notify.fills, true);
+    r = await call(router, 'POST', '/prefs/favorites', { id: 1, body: { favorites: ['ETHUSDT', 'BTCUSDT', 'ETHUSDT'] } });
+    assert.deepStrictEqual(r.body.favorites, ['ETHUSDT', 'BTCUSDT'], 'deduped, order kept');
+    assert.strictEqual((await call(router, 'POST', '/prefs/favorites', { id: 1, body: { favorites: ['NOPE'] } })).status, 400);
+    assert.strictEqual((await call(router, 'POST', '/prefs/favorites', { id: 1, body: { favorites: 'x' } })).status, 400);
+    r = await call(router, 'POST', '/prefs/notify', { id: 1, body: { fills: false } });
+    assert.strictEqual(r.body.notify.fills, false); assert.strictEqual(r.body.notify.protect, true);
+    assert.strictEqual((await call(router, 'POST', '/prefs/notify', { id: 1, body: { evil: true } })).status, 400);
+    assert.strictEqual((await call(router, 'POST', '/prefs/notify', { id: 1, body: { fills: 'yes' } })).status, 400);
+    await store.ensureAccount('tg:2');
+    assert.deepStrictEqual((await call(router, 'GET', '/prefs', { id: 2 })).body.favorites, [], 'prefs are per user');
+
+    const mark = Number(prices.getPrice('BTCUSDT'));
+    r = await call(router, 'POST', '/alerts', { id: 1, body: { symbol: 'BTCUSDT', price: String(mark * 1.1) } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body)); assert.strictEqual(r.body.alert.direction, 'above');
+    const aboveId = r.body.alert.id;
+    r = await call(router, 'POST', '/alerts', { id: 1, body: { symbol: 'BTCUSDT', price: String(mark * 0.9) } });
+    assert.strictEqual(r.body.alert.direction, 'below');
+    assert.strictEqual((await call(router, 'POST', '/alerts', { id: 1, body: { symbol: 'BTCUSDT', price: String(mark) } })).status, 400, 'equal to mark');
+    assert.strictEqual((await call(router, 'POST', '/alerts', { id: 1, body: { symbol: 'FAKE', price: '1' } })).status, 400);
+    assert.strictEqual((await call(router, 'POST', '/alerts', { id: 1, body: { symbol: 'BTCUSDT', price: '-5' } })).status, 400);
+    assert.strictEqual((await call(router, 'POST', '/alerts', { id: 1, body: { symbol: 'BTCUSDT', price: 'abc' } })).status, 400);
+    // another user cannot cancel mine
+    assert.strictEqual((await call(router, 'POST', '/alerts/cancel', { id: 2, body: { id: aboveId } })).status, 404);
+
+    const notify = require('../src/notify');
+    const sent = [];
+    notify.setSender(async (uid, text) => { sent.push({ uid, text }); return true; });
+    notify.init(store);
+    assert.strictEqual((await call(router, 'GET', '/prefs', { id: 1 })).body.lang, 'en', 'default language is English');
+    assert.strictEqual((await call(router, 'POST', '/prefs/lang', { id: 1, body: { lang: 'de' } })).status, 400);
+    await call(router, 'POST', '/prefs/lang', { id: 1, body: { lang: 'fa' } });
+    assert.strictEqual((await call(router, 'GET', '/prefs', { id: 1 })).body.lang, 'fa');
+    // price crosses up: the "above" alert fires exactly once
+    prices.p.BTCUSDT = String(mark * 1.2);
+    await notify.tick({ prices, store });
+    await notify.tick({ prices, store });
+    await new Promise((res) => setTimeout(res, 20));
+    assert.strictEqual(sent.filter((m) => m.text.includes('هشدار قیمت')).length, 1, 'fires once (Persian user)');
+    assert.strictEqual(sent[0].uid, 'tg:1');
+    r = await call(router, 'GET', '/alerts', { id: 1 });
+    assert.strictEqual(r.body.alerts.find((a) => a.id === aboveId).status, 'triggered');
+    // toggle off -> no message
+    await call(router, 'POST', '/prefs/notify', { id: 1, body: { price_alerts: false } });
+    sent.length = 0;
+    prices.p.BTCUSDT = String(mark * 0.5);
+    await notify.tick({ prices, store });
+    await new Promise((res) => setTimeout(res, 20));
+    assert.strictEqual(sent.length, 0, 'respects the toggle');
+    // English user gets English text
+    await call(router, 'POST', '/prefs/lang', { id: 1, body: { lang: 'en' } });
+    await call(router, 'POST', '/prefs/notify', { id: 1, body: { price_alerts: true } });
+    await call(router, 'POST', '/alerts', { id: 1, body: { symbol: 'BTCUSDT', price: String(mark * 3) } });
+    prices.p.BTCUSDT = String(mark * 3.5);
+    sent.length = 0;
+    await notify.tick({ prices, store });
+    await new Promise((res) => setTimeout(res, 20));
+    assert.ok(sent.length === 1 && sent[0].text.includes('Price alert'), 'English text: ' + JSON.stringify(sent));
+    // active limit of 10
+    await call(router, 'POST', '/prefs/notify', { id: 1, body: { price_alerts: true } });
+    prices.p.BTCUSDT = String(mark);
+    for (let i = 0; i < 10; i++) await call(router, 'POST', '/alerts', { id: 2, body: { symbol: 'BTCUSDT', price: String(mark * (2 + i)) } });
+    r = await call(router, 'POST', '/alerts', { id: 2, body: { symbol: 'BTCUSDT', price: String(mark * 20) } });
+    assert.strictEqual(r.status, 400);
+    notify.setSender(async () => true);
+  });
+
+  await t('v3.4: user notices — limit fill, TP/SL, liquidation, early warning (once), toggles', async () => {
+    const notify = require('../src/notify');
+    const engine = require('../src/engine');
+    const { store, prices, router } = await setup();
+    const sent = [];
+    notify.reset(); notify.setSender(async (uid, text) => { sent.push({ uid, text }); return true; }); notify.init(store);
+    await call(router, 'POST', '/prefs/lang', { id: 1, body: { lang: 'fa' } });
+    const wait = () => new Promise((res) => setTimeout(res, 20));
+    // limit buy fills via engine -> notice; a market buy by the user -> no notice
+    let r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'limit', qty: '0.005', price: '90000' } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'market', qty: '0.001' } });
+    await wait(); assert.strictEqual(sent.length, 0, 'own market order sends nothing');
+    prices.p.BTCUSDT = String(89000);
+    await engine.run(store, prices); await wait();
+    assert.strictEqual(sent.length, 1); assert.ok(sent[0].text.includes('سفارش لیمیت'));
+    // futures long 10x with stop-loss
+    sent.length = 0;
+    prices.p.BTCUSDT = String(100000);
+    r = await call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'long', leverage: 10, amount: '100', sl: '97000' } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    const pos = r.body.position || r.body;
+    // approach liquidation (~90100): ratio <= 25%
+    prices.p.BTCUSDT = String(92500);
+    // keep stop-loss out of the way for the warning step
+    await call(router, 'POST', '/futures/protect', { id: 1, body: { positionId: pos.id, tp: '', sl: '' } });
+    await notify.tick({ prices, store }); await notify.tick({ prices, store }); await wait();
+    assert.strictEqual(sent.filter((m) => m.text.includes('نزدیک لیکوئید')).length, 1, 'early warning only once');
+    // price recovers then dips again -> re-armed
+    prices.p.BTCUSDT = String(99000);
+    await notify.tick({ prices, store });
+    prices.p.BTCUSDT = String(92500);
+    await notify.tick({ prices, store }); await wait();
+    assert.strictEqual(sent.filter((m) => m.text.includes('نزدیک لیکوئید')).length, 2, 're-armed after recovery');
+    // liquidation notice, and the toggle silences it
+    await call(router, 'POST', '/prefs/notify', { id: 1, body: { protect: false } });
+    sent.length = 0;
+    prices.p.BTCUSDT = String(80000);
+    await engine.run(store, prices); await wait();
+    assert.strictEqual(sent.length, 0, 'protect toggle off silences liquidation notice');
+    await call(router, 'POST', '/prefs/notify', { id: 1, body: { protect: true } });
+    // second position liquidates with the toggle on
+    prices.p.BTCUSDT = String(100000);
+    await call(router, 'POST', '/futures/open', { id: 1, body: { symbol: 'BTCUSDT', side: 'long', leverage: 10, amount: '100', tp: '110000' } });
+    prices.p.BTCUSDT = String(111000);
+    await engine.run(store, prices); await wait();
+    assert.ok(sent.some((m) => m.text.includes('حد سود')), 'take-profit notice');
+    notify.setSender(async () => true); notify.reset();
+  });
+
   console.log(`\n${passed} passed`);
 })();

@@ -63,3 +63,5 @@
 .theme-pick button[data-theme-set="light"] i { background: #f3f5fa; }
 .theme-pick button[data-theme-set="auto"] i { background: linear-gradient(105deg, #050507 50%, #f3f5fa 50%); }
 .theme-pick button.on { color: var(--text); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+#lang-pick { grid-template-columns: repeat(2, 1fr); }
+#lang-pick button { padding: 12px 4px; font-size: 14px; font-weight: 700; }

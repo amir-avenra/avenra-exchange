@@ -225,6 +225,15 @@ async function notifyAdmins(text) {
   }
 }
 
+// Plain text to ONE user (chat id = numeric part of uid "tg:<id>").
+// Best-effort, never throws; returns true when Telegram accepted it.
+async function notifyUser(uid, text) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const m = /^tg:(\d{1,15})$/.exec(String(uid || ''));
+  if (!token || !m || !text) return false;
+  try { await callApi(token, 'sendMessage', { chat_id: m[1], text: rtlLines(String(text).split('\n')) }); return true; } catch { return false; }
+}
+
 async function notifyTrade(ev) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chats = adminChatIds();
@@ -240,7 +249,7 @@ async function notifyTrade(ev) {
   }
 }
 
-module.exports = { buildStartMessage, startBot, notifyTrade, notifyAdmins, formatTradeAlert, DEFAULT_MINI_APP_URL, prepareSharePhoto, shareUploadChatId, getUserAvatar };
+module.exports = { buildStartMessage, startBot, notifyTrade, notifyAdmins, notifyUser, formatTradeAlert, DEFAULT_MINI_APP_URL, prepareSharePhoto, shareUploadChatId, getUserAvatar };
 
 // ---- Telegram-native share (WebApp.shareMessage) --------------------------
 // Upload-then-delete: the result-card PNG lives in memory only. It is sent

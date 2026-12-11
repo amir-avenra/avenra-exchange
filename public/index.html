@@ -10,9 +10,12 @@
 <link rel="stylesheet" href="/css/style.css?v=__APP_VERSION__">
 <link rel="stylesheet" href="/css/polish.css?v=__APP_VERSION__">
 <link rel="stylesheet" href="/css/theme.css?v=__APP_VERSION__">
+<link rel="stylesheet" href="/css/rtl.css?v=__APP_VERSION__">
 <link rel="stylesheet" href="/css/light.css?v=__APP_VERSION__">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="/js/theme-switch.js?v=__APP_VERSION__"></script>
+<script src="/js/i18n.js?v=__APP_VERSION__"></script>
+<script src="/js/i18n-fa.js?v=__APP_VERSION__"></script>
 </head>
 <body data-view="home">
 <div class="aurora" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i><span class="grain"></span></div>
@@ -107,6 +110,16 @@
         <div class="theme-pick" id="theme-pick" role="group" aria-label="Appearance">
           <button type="button" data-theme-set="dark"><i></i>Dark</button><button type="button" data-theme-set="light"><i></i>Light</button><button type="button" data-theme-set="auto"><i></i>Auto</button>
         </div></div>
+      <div class="switch-row" style="display:block"><span>Language<small>Choose the app language.</small></span>
+        <div class="theme-pick" id="lang-pick" role="group" aria-label="Language" data-no-i18n>
+          <button type="button" data-lang-set="en">English</button><button type="button" data-lang-set="fa">فارسی</button>
+        </div></div>
+      <h3 style="margin-top:14px;">Telegram notifications</h3>
+      <p class="note" style="margin:0 0 4px">The bot sends these to your Telegram chat. If nothing arrives, open the bot once and press Start.</p>
+      <label class="switch-row"><span>Limit orders filled<small>When a limit order you placed is executed.</small></span><input type="checkbox" data-notify="fills" checked></label>
+      <label class="switch-row"><span>Take-profit, stop-loss and liquidation<small>When one of your futures positions is closed automatically.</small></span><input type="checkbox" data-notify="protect" checked></label>
+      <label class="switch-row"><span>Close to liquidation<small>One warning when the price is near your liquidation price.</small></span><input type="checkbox" data-notify="liq_warn" checked></label>
+      <label class="switch-row"><span>Price alerts<small>When a price you set on the bell is reached.</small></span><input type="checkbox" data-notify="price_alerts" checked></label>
       <h3 style="margin-top:14px;">Balances</h3>
       <div id="profile-balances"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div>
       <h3 style="margin-top:14px;">Activity</h3>
@@ -238,7 +251,7 @@
   <div class="tickerbar" id="tickerbar">
     <div class="tb-main">
       <img class="coin-icon lg" id="pair-icon" src="/img/btc.svg" alt="">
-      <div class="tb-id"><span class="ph-symbol" id="pair-symbol">BTC/USDT</span><span class="tb-sub"><span class="mode-chip" id="mode-chip">SPOT</span><button class="fav-btn" id="fav-btn" type="button" aria-pressed="false" aria-label="Add to favorites">★</button></span></div>
+      <div class="tb-id"><span class="ph-symbol" id="pair-symbol">BTC/USDT</span><span class="tb-sub"><span class="mode-chip" id="mode-chip">SPOT</span><button class="fav-btn" id="fav-btn" type="button" aria-pressed="false" aria-label="Add to favorites">★</button><button class="fav-btn bell-btn" id="alert-btn" type="button" aria-label="Price alerts"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg><i class="bell-dot" id="alert-dot" hidden></i></button></span></div>
       <div class="tb-px"><span class="ph-price" id="pair-price">—</span><span class="ph-change" id="pair-change">—</span></div>
     </div>
     <div class="tb-stats">
@@ -490,5 +503,7 @@
 <script src="/js/home.js?v=__APP_VERSION__"></script>
 <script src="/js/wallet.js?v=__APP_VERSION__"></script>
 <script src="/js/trade.js?v=__APP_VERSION__"></script>
+<script src="/js/alerts-ui.js?v=__APP_VERSION__"></script>
+<script src="/js/countup.js?v=__APP_VERSION__"></script>
 </body>
 </html>

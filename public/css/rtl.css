@@ -1,0 +1,48 @@
+/* Persian / right-to-left. Everything here is scoped to the fa language, so
+   English is unaffected. Rules of thumb:
+   - text and layout mirror (dir="rtl" on <html>);
+   - prices, quantities, charts, the order book and the dock stay left-to-right
+     like on any trading terminal, so digits never reorder;
+   - Persian letters join, so no letter-spacing / uppercase transforms. */
+:root[lang="fa"] body {
+  font-family: 'Vazirmatn', 'Inter', 'Noto Sans Arabic', Tahoma, 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+:root[lang="fa"] *, :root[lang="fa"] *::before, :root[lang="fa"] *::after { letter-spacing: 0 !important; text-transform: none !important; }
+:root[lang="fa"] .brand { font-family: 'Inter', sans-serif; letter-spacing: .12em !important; }
+
+/* keep numbers and technical text LTR */
+:root[dir="rtl"] input,
+:root[dir="rtl"] .ph-price, :root[dir="rtl"] .ph-change, :root[dir="rtl"] .tb-px,
+:root[dir="rtl"] .pc-price, :root[dir="rtl"] .pc-change,
+:root[dir="rtl"] .trend-price, :root[dir="rtl"] .trend-chg,
+:root[dir="rtl"] #total-balance-value, :root[dir="rtl"] #home-total-value,
+:root[dir="rtl"] .tape,
+:root[dir="rtl"] .book, :root[dir="rtl"] #order-book, :root[dir="rtl"] .chart-wrap, :root[dir="rtl"] [id$="-chart"], :root[dir="rtl"] .tv-lightweight-charts,
+:root[dir="rtl"] .num, :root[dir="rtl"] .copyable { direction: ltr; }
+:root[dir="rtl"] input { text-align: left; }
+:root[dir="rtl"] input::placeholder { text-align: right; direction: rtl; }
+:root[dir="rtl"] #fav-btn, :root[dir="rtl"] #alert-btn { direction: ltr; }
+
+/* tables keep numeric alignment but their text headers read RTL */
+:root[dir="rtl"] th, :root[dir="rtl"] td { unicode-bidi: plaintext; }
+
+/* switch knob */
+:root[dir="rtl"] .switch-row input::after { left: auto; right: 2px; }
+:root[dir="rtl"] .switch-row input:checked::after { transform: translateX(-18px); }
+
+/* skeleton shimmer runs the other way */
+:root[dir="rtl"] .skel::after { animation-direction: reverse; }
+
+/* numbers with a sign / currency symbol must not be reshuffled by the sentence around them */
+:root[dir="rtl"] b.up, :root[dir="rtl"] b.down, :root[dir="rtl"] i.up, :root[dir="rtl"] i.down,
+:root[dir="rtl"] .hist-chg, :root[dir="rtl"] [data-pnl], :root[dir="rtl"] .cr-nums,
+:root[dir="rtl"] #ohlc, :root[dir="rtl"] .tf-row { unicode-bidi: isolate; direction: ltr; }
+:root[dir="rtl"] .profile-name, :root[dir="rtl"] .u-name { unicode-bidi: plaintext; }
+
+/* tables mirror: first column on the right, numbers aligned to the left edge of their cell */
+:root[dir="rtl"] th, :root[dir="rtl"] td { text-align: left; }
+:root[dir="rtl"] th:first-child, :root[dir="rtl"] td:first-child { text-align: right; }
+:root[dir="rtl"] td { unicode-bidi: plaintext; }
+:root[dir="rtl"] #wallet-view th:first-child, :root[dir="rtl"] #wallet-view td:first-child { padding-left: 6px; padding-right: 0; }
+:root[dir="rtl"] #wallet-view th:last-child, :root[dir="rtl"] #wallet-view td:last-child { padding-right: 6px; padding-left: 0; }
+:root[dir="rtl"] .al-chips, :root[dir="rtl"] .al-chips button, :root[dir="rtl"] .al-field span { direction: ltr; }

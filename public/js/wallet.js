@@ -76,7 +76,7 @@
       if (!d.entries.length) { box.innerHTML = '<p class="empty">No activity yet. Every balance change will be listed here.</p>'; return; }
       box.innerHTML = d.entries.map((e) => {
         const v = Number(e.delta);
-        return `<div class="led-row"><div><b>${esc(KINDS[e.kind] || e.kind)}</b><small>${esc(new Date(e.created_at).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' }))}</small></div>
+        return `<div class="led-row"><div><b>${esc(KINDS[e.kind] || e.kind)}</b><small>${esc(new Date(e.created_at).toLocaleString(I18n.loc('en-GB'), { dateStyle: 'short', timeStyle: 'short' }))}</small></div>
           <div class="led-amt"><b class="${v >= 0 ? 'up' : 'down'}">${v >= 0 ? '+' : ''}${fmtNum(v, 6)} ${esc(e.asset)}</b><small>Balance ${fmtNum(e.balance_after, 6)}</small></div></div>`;
       }).join('');
     } catch (err) { box.innerHTML = `<p class="empty">${esc(err.message)}</p>`; }

@@ -281,3 +281,22 @@ Dockerfile           optional container build
 - **هشدار خودکار ادمین** (`src/alerts.js`): قیمت کهنه/برگشت، قطع دیتابیس، ۳ لیکوئید در ۵ دقیقه، سود بزرگ، پوزیشن خیلی بزرگ. هم در Admin → Overview → Alerts و هم در تلگرام ادمین‌ها؛ آستانه‌ها در `.env.example` (`ALERT_*`). بستن اجباری توسط ادمین هشدار نمی‌دهد.
 - **برچسب و یادداشت کاربر**: جدول جدید `user_meta` (مایگریشن خودکار). در کارت کاربر: برچسب (تا ۸، هر کدام ≤۲۴ حرف؛ فارسی هم مجاز) + یادداشت خصوصی ≤۵۰۰ حرف؛ فیلتر برچسب در لیست کاربران؛ ثبت در audit. کاربر هرگز این‌ها را نمی‌بیند.
 - تست‌ها: ۳۲ تست (`NODE_PATH=test/shim/node_modules node test/exchange.test.js`).
+
+## v3.4 — trading experience
+
+- **Favorites on the server** (`user_prefs.favorites`): follow the user across devices. Local favorites are uploaded once if the server list is empty.
+- **Price alerts** (`price_alerts`, bell button in the pair header): up to 10 active per user, direction is derived from the current price, each alert fires once (atomic status change) and sends a Telegram message.
+- **Telegram notices to the user** (`src/notify.js`): limit order filled, take-profit / stop-loss hit, liquidation, and one early warning when the price is within 25% of the entry→liquidation distance (re-armed after recovery past 50%). A user's own manual actions send nothing. Four switches in Profile → Telegram notifications (`user_prefs.notify`).
+- **Plain-language order confirmation**: one sentence at the top of the spot and futures confirmation sheets.
+- API: `GET /prefs`, `POST /prefs/favorites`, `POST /prefs/notify`, `GET/POST /alerts`, `POST /alerts/cancel`.
+- Telegram can only message users who have pressed Start in the bot.
+
+## v3.5 — English + Persian (RTL)
+
+- **Two languages, one app.** Profile → Language switches between English (LTR) and فارسی (RTL). The choice is saved on the device and on the server (`user_prefs.lang`); first launch follows the Telegram language, then the browser language. Switching reloads the app so every screen is rebuilt in the new language.
+- **How translation works** (`public/js/i18n.js`, `public/js/i18n-fa.js`): the app text stays English; in Persian mode every visible text goes through a dictionary keyed by the exact English text, plus patterns for sentences with numbers. A string that has no translation stays English instead of breaking. To add or fix a translation, edit `i18n-fa.js` only.
+- **RTL layout** (`public/css/rtl.css`): layout mirrors; prices, quantities, charts, the order book and ticker stay left-to-right like on any trading terminal; numbers inside Persian sentences are isolated so signs and `$` never jump around; no letter-spacing/uppercase for Persian. Digits stay Latin everywhere; dates use the Persian (Jalali) calendar with Latin digits.
+- **Font:** Persian text uses `Vazirmatn` if installed, otherwise the device's own Persian-capable font (Telegram's phones have one). To bundle Vazirmatn, add the font file and an `@font-face` in `rtl.css`.
+- **Telegram messages to users** (limit fill, TP/SL, liquidation, price alerts) are sent in the user's language. Admin alerts and the share-card caption stay English.
+- **Count-up animation** on the total balance (header, home, wallet): the number rolls to its new value; disabled when the device asks for reduced motion.
+- Merged on top of the updated exchange (Telegram-native share, avatars, header theme toggle). New table column: `user_prefs.lang` (migration is idempotent).

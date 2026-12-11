@@ -38,7 +38,7 @@ async function tryFillOrder(store, prices, order) {
   if (trade) {
     console.log(`[engine] filled limit order #${order.id} ${order.symbol} ${order.side} ${order.qty} @ ${order.price}`);
     tradeEvents.push('spot_fill', {
-      uid: order.uid, symbol: order.symbol, side: order.side,
+      source: 'engine', uid: order.uid, symbol: order.symbol, side: order.side,
       qty: qty.toString(), price: price.toString(),
       total: notional.toString(), fee: fee.toString(),
     });
@@ -120,7 +120,7 @@ async function checkLiquidations(store, prices) {
       if (!done) continue; // the user closed it a moment earlier
       if (liq) {
         tradeEvents.push('futures_liquidated', {
-          uid: pos.uid, symbol: pos.symbol, side: pos.side,
+          source: 'engine', uid: pos.uid, symbol: pos.symbol, side: pos.side,
           leverage: pos.leverage, qty: pos.qty,
           entry_price: pos.entry_price, liquidation_price: pos.liquidation_price,
           margin: pos.margin, realized_pnl: s.realized.toString(), fee: s.fee.toString(),
@@ -128,7 +128,7 @@ async function checkLiquidations(store, prices) {
         console.log(`[engine] LIQUIDATED position #${pos.id} ${pos.symbol} ${pos.side} @ ${pos.liquidation_price}`);
       } else {
         tradeEvents.push('futures_close', {
-          uid: pos.uid, symbol: pos.symbol, side: pos.side,
+          source: 'engine', uid: pos.uid, symbol: pos.symbol, side: pos.side,
           leverage: pos.leverage, qty: pos.qty, reason: trig,
           entry_price: pos.entry_price, close_price: D(price).toString(),
           realized_pnl: s.realized.toString(), fee: s.fee.toString(), margin: pos.margin,

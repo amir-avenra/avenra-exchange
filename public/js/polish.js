@@ -26,7 +26,7 @@
   function flash(node) {
     const el = node.nodeType === 3 ? node.parentElement : node;
     const target = el && el.closest && el.closest(FLASH);
-    if (!target) return;
+    if (!target || target.dataset.counting) return;
     const now = num(target.textContent);
     const prev = last.get(target);
     last.set(target, now);
@@ -64,12 +64,12 @@
   };
 
   // ---- confirm sheet -------------------------------------------------------
-  function confirmSheet({ title, text, rows = [], ok = 'Confirm', danger = false }) {
+  function confirmSheet({ title, summary, text, rows = [], ok = 'Confirm', danger = false }) {
     return new Promise((resolve) => {
       const back = document.createElement('div');
       back.className = 'sheet-back';
       back.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
-        <h4>${esc(title)}</h4>${text ? `<p>${esc(text)}</p>` : ''}
+        <h4>${esc(title)}</h4>${summary ? `<p class="sum">${esc(summary)}</p>` : ''}${text ? `<p>${esc(text)}</p>` : ''}
         ${rows.length ? `<div class="rows">${rows.map((r) => `<div><span>${esc(r[0])}</span><b>${esc(r[1])}</b></div>`).join('')}</div>` : ''}
         <div class="btns"><button data-x="0">Cancel</button><button data-x="1" class="${danger ? 'danger' : 'ok'}">${esc(ok)}</button></div></div>`;
       const done = (v) => { back.remove(); document.removeEventListener('keydown', onKey); resolve(v); };

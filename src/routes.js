@@ -15,6 +15,9 @@ const { prepareSharePhoto } = require('./bot');
 const { ensureAvatar } = require('./avatars');
 const tradeEvents = require('./events');
 const alerts = require('./alerts');
+const MAX_ACTIVE_ALERTS = 10;
+const MAX_FAVORITES = 40;
+const NOTIFY_KEYS = ['fills', 'protect', 'liq_warn', 'price_alerts'];
 const { createLimiter } = require('./ratelimit');
 
 const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'GRAM', 'NOT', 'DOGE', 'TRX', 'ADA', 'LINK', 'AVAX', 'XLM', 'SUI', 'LTC', 'DOT', 'XAU', 'XAG', 'WTI'];
@@ -842,6 +845,91 @@ function createRouter(store, prices) {
     }
     return out;
   }
+  // ---- v3.4: preferences (favorites, notifications) + price alerts ----------
+  router.get('/prefs', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    await store.ensureAccount(id.uid);
+    res.json(await store.getPrefs(id.uid));
+  }));
+
+  router.post('/prefs/favorites', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const list = req.body && req.body.favorites;
+    if (!Array.isArray(list) || list.length > MAX_FAVORITES) return res.status(400).json({ error: `favorites must be a list of at most ${MAX_FAVORITES} symbols` });
+    const out = [];
+    for (const s of list) {
+      if (typeof s !== 'string' || !SYMBOLS.includes(s)) return res.status(400).json({ error: `unknown symbol ${String(s).slice(0, 20)}` });
+      if (!out.includes(s)) out.push(s);
+    }
+    await store.ensureAccount(id.uid);
+    res.json(await store.setPrefs(id.uid, { favorites: out }));
+  }));
+
+  router.post('/prefs/lang', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const lang = req.body && req.body.lang;
+    if (lang !== 'en' && lang !== 'fa') return res.status(400).json({ error: 'lang must be en or fa' });
+    await store.ensureAccount(id.uid);
+    res.json(await store.setPrefs(id.uid, { lang }));
+  }));
+
+  router.post('/prefs/notify', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const body = req.body || {};
+    const patch = {};
+    for (const k of Object.keys(body)) {
+      if (!NOTIFY_KEYS.includes(k) || typeof body[k] !== 'boolean') return res.status(400).json({ error: `invalid setting ${k}` });
+      patch[k] = body[k];
+    }
+    if (!Object.keys(patch).length) return res.status(400).json({ error: 'nothing to update' });
+    await store.ensureAccount(id.uid);
+    res.json(await store.setPrefs(id.uid, { notify: patch }));
+  }));
+
+  router.get('/alerts', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    await store.ensureAccount(id.uid);
+    res.json({ alerts: await store.listAlerts(id.uid), max_active: MAX_ACTIVE_ALERTS });
+  }));
+
+  router.post('/alerts', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const symbol = String((req.body && req.body.symbol) || '');
+    if (!SYMBOLS.includes(symbol)) return res.status(400).json({ error: 'unknown symbol' });
+    let target;
+    try { target = D(String(req.body.price)); } catch { return res.status(400).json({ error: 'price must be a number' }); }
+    if (!target.isFinite() || target.lte(0) || target.gt(MAX_AMOUNT)) return res.status(400).json({ error: 'price must be a positive number' });
+    const mark = prices.getPrice(symbol);
+    if (!mark) return res.status(503).json({ error: 'price unavailable, try again in a moment' });
+    const m = D(mark);
+    if (target.eq(m)) return res.status(400).json({ error: 'Target equals the current price' });
+    const direction = target.gt(m) ? 'above' : 'below';
+    await store.ensureAccount(id.uid);
+    try {
+      const a = await store.createAlert(id.uid, { symbol, direction, price: target.toString() }, MAX_ACTIVE_ALERTS);
+      res.json({ alert: a });
+    } catch (err) {
+      if (err.code === 'LIMIT') return res.status(400).json({ error: `You can have at most ${MAX_ACTIVE_ALERTS} active alerts` });
+      throw err;
+    }
+  }));
+
+  router.post('/alerts/cancel', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const n = Number(req.body && req.body.id);
+    if (!Number.isInteger(n) || n <= 0) return res.status(400).json({ error: 'invalid id' });
+    const ok = await store.cancelAlert(id.uid, n);
+    if (!ok) return res.status(404).json({ error: 'alert not found or already finished' });
+    res.json({ ok: true });
+  }));
+
   router.post('/admin/user/meta', asyncHandler(async (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;

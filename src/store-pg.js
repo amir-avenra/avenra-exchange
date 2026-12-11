@@ -217,6 +217,60 @@ function createPgStore(databaseUrl) {
       });
     },
 
+    // ---- v3.4: prefs + price alerts ----
+    async getPrefs(uid) {
+      const { rows } = await pool.query('SELECT favorites, notify, lang FROM user_prefs WHERE uid = $1', [uid]);
+      const r = rows[0] || { favorites: [], notify: {}, lang: 'en' };
+      return { favorites: r.favorites, notify: { fills: true, protect: true, liq_warn: true, price_alerts: true, ...r.notify }, lang: r.lang };
+    },
+    async setPrefs(uid, patch) {
+      const ok = await pool.query('SELECT 1 FROM accounts WHERE uid = $1', [uid]);
+      if (!ok.rows.length) return null;
+      await pool.query(
+        `INSERT INTO user_prefs (uid, favorites, notify, lang) VALUES ($1, COALESCE($2::text[], '{}'), COALESCE($3::jsonb, '{}'::jsonb), COALESCE($4, 'en'))
+         ON CONFLICT (uid) DO UPDATE SET
+           favorites = COALESCE($2::text[], user_prefs.favorites),
+           notify = user_prefs.notify || COALESCE($3::jsonb, '{}'::jsonb),
+           lang = COALESCE($4, user_prefs.lang),
+           updated_at = now()`,
+        [uid, patch.favorites || null, patch.notify ? JSON.stringify(patch.notify) : null, patch.lang || null]);
+      const { rows } = await pool.query('SELECT favorites, notify, lang FROM user_prefs WHERE uid = $1', [uid]);
+      return { favorites: rows[0].favorites, notify: { fills: true, protect: true, liq_warn: true, price_alerts: true, ...rows[0].notify }, lang: rows[0].lang };
+    },
+    async createAlert(uid, { symbol, direction, price }, maxActive) {
+      return withTx(async (c) => {
+        const ok = await c.query('SELECT 1 FROM accounts WHERE uid = $1 FOR UPDATE', [uid]);
+        if (!ok.rows.length) return null;
+        const n = await c.query("SELECT count(*)::int AS n FROM price_alerts WHERE uid = $1 AND status = 'active'", [uid]);
+        if (n.rows[0].n >= maxActive) throw Object.assign(new Error('Too many active alerts'), { code: 'LIMIT' });
+        const { rows } = await c.query(
+          'INSERT INTO price_alerts (uid, symbol, direction, price) VALUES ($1,$2,$3,$4) RETURNING *',
+          [uid, symbol, direction, String(price)]);
+        return rows[0];
+      });
+    },
+    async listAlerts(uid, recent = 10) {
+      const { rows } = await pool.query(
+        `(SELECT * FROM price_alerts WHERE uid = $1 AND status = 'active' ORDER BY id DESC)
+         UNION ALL
+         (SELECT * FROM price_alerts WHERE uid = $1 AND status = 'triggered' ORDER BY id DESC LIMIT $2)`, [uid, recent]);
+      return rows;
+    },
+    async cancelAlert(uid, id) {
+      const { rowCount } = await pool.query("UPDATE price_alerts SET status = 'cancelled' WHERE id = $1 AND uid = $2 AND status = 'active'", [id, uid]);
+      return rowCount > 0;
+    },
+    async listActiveAlerts() {
+      const { rows } = await pool.query("SELECT * FROM price_alerts WHERE status = 'active'");
+      return rows;
+    },
+    async triggerAlert(id, price) {
+      const { rows } = await pool.query(
+        "UPDATE price_alerts SET status = 'triggered', triggered_at = now(), triggered_price = $2 WHERE id = $1 AND status = 'active' RETURNING *",
+        [id, String(price)]);
+      return rows[0] || null;
+    },
+
     // ---- admin tags + note (user_meta) ----
     async getUserMeta(uid) {
       const { rows } = await pool.query('SELECT tags, note, updated_by, updated_at FROM user_meta WHERE uid = $1', [uid]);

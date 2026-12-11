@@ -186,6 +186,58 @@ function createMemoryStore() {
     return { uid, frozen: a.frozen, frozen_reason: a.frozen_reason };
   }
 
+
+  // ---- v3.4: prefs + price alerts ----
+  const NOTIFY_DEFAULT = { fills: true, protect: true, liq_warn: true, price_alerts: true };
+  const prefsMap = new Map(); // uid -> { favorites, notify }
+  const alertsMap = new Map(); // id -> alert
+  let alertSeq = 1;
+  async function getPrefs(uid) {
+    const p = prefsMap.get(uid) || { favorites: [], notify: {} };
+    return { favorites: [...p.favorites], notify: { ...NOTIFY_DEFAULT, ...p.notify }, lang: p.lang || 'en' };
+  }
+  async function setPrefs(uid, patch) {
+    if (!accounts.has(uid)) return null;
+    const cur = prefsMap.get(uid) || { favorites: [], notify: {} };
+    const next = {
+      favorites: patch.favorites ? [...patch.favorites] : cur.favorites,
+      notify: patch.notify ? { ...cur.notify, ...patch.notify } : cur.notify,
+      lang: patch.lang || cur.lang || 'en',
+    };
+    prefsMap.set(uid, next);
+    return getPrefs(uid);
+  }
+  async function createAlert(uid, { symbol, direction, price }, maxActive) {
+    if (!accounts.has(uid)) return null;
+    let n = 0;
+    for (const a of alertsMap.values()) if (a.uid === uid && a.status === 'active') n++;
+    if (n >= maxActive) throw Object.assign(new Error('Too many active alerts'), { code: 'LIMIT' });
+    const a = { id: alertSeq++, uid, symbol, direction, price: String(price), status: 'active', created_at: now(), triggered_at: null, triggered_price: null };
+    alertsMap.set(a.id, a);
+    return { ...a };
+  }
+  async function listAlerts(uid, recent = 10) {
+    const all = [...alertsMap.values()].filter((a) => a.uid === uid && a.status !== 'cancelled').sort((x, y) => y.id - x.id);
+    const active = all.filter((a) => a.status === 'active');
+    const done = all.filter((a) => a.status === 'triggered').slice(0, recent);
+    return [...active, ...done].map((a) => ({ ...a }));
+  }
+  async function cancelAlert(uid, id) {
+    const a = alertsMap.get(Number(id));
+    if (!a || a.uid !== uid || a.status !== 'active') return false;
+    a.status = 'cancelled';
+    return true;
+  }
+  async function listActiveAlerts() {
+    return [...alertsMap.values()].filter((a) => a.status === 'active').map((a) => ({ ...a }));
+  }
+  async function triggerAlert(id, price) {
+    const a = alertsMap.get(Number(id));
+    if (!a || a.status !== 'active') return null;
+    a.status = 'triggered'; a.triggered_at = now(); a.triggered_price = String(price);
+    return { ...a };
+  }
+
   const userMeta = new Map(); // uid -> { tags, note, updated_by, updated_at }
   async function getUserMeta(uid) {
     return { ...(userMeta.get(uid) || { tags: [], note: null, updated_by: null, updated_at: null }) };
@@ -271,7 +323,7 @@ function createMemoryStore() {
   }
 
   async function audit(actor, action, detail) { audits.push({ at: now(), actor, action, detail }); if (audits.length > 500) audits.shift(); }
-  Object.assign(extra, { getUserMeta, setUserMeta, listUserMeta, setFrozen, auditLog, marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, audit, async ping() { return true; }, async close() {} });
+  Object.assign(extra, { getPrefs, setPrefs, createAlert, listAlerts, cancelAlert, listActiveAlerts, triggerAlert, getUserMeta, setUserMeta, listUserMeta, setFrozen, auditLog, marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, audit, async ping() { return true; }, async close() {} });
 
 
   const store = {
