@@ -11,6 +11,7 @@
 // log, is the admin's trade report. The send is fire-and-forget and can
 // never break the trade.
 const bot = require('./bot');
+const alerts = require('./alerts');
 const events = [];
 let seq = 0;
 const MAX_EVENTS = 200;
@@ -52,6 +53,7 @@ function push(type, data) {
   }
   events.push(ev);
   if (events.length > MAX_EVENTS) events.shift();
+  alerts.onTrade(ev); // automatic admin alerts (big win, liquidation burst, ...)
   // Report to admins as a Telegram message (fire-and-forget; never throws).
   try {
     const p = bot.notifyTrade(ev);

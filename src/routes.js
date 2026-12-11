@@ -12,6 +12,7 @@ const hyperliquid = require('./hyperliquid');
 const engine = require('./engine');
 const { verifyInitData, isAdminId } = require('./telegram');
 const tradeEvents = require('./events');
+const alerts = require('./alerts');
 const { createLimiter } = require('./ratelimit');
 
 const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'GRAM', 'NOT', 'DOGE', 'TRX', 'ADA', 'LINK', 'AVAX', 'XLM', 'SUI', 'LTC', 'DOT', 'XAU', 'XAG', 'WTI'];
@@ -756,7 +757,8 @@ function createRouter(store, prices) {
   router.get('/admin/users', asyncHandler(async (req, res) => {
     const admin = requireAdmin(req, res);
     if (!admin) return;
-    const rows = await store.listUsersSummary(2000);
+    const [rows, metaAll] = await Promise.all([store.listUsersSummary(2000), store.listUserMeta()]);
+    const tagQ = String(req.query.tag || '').trim().toLowerCase().slice(0, 24);
     const q = String(req.query.q || '').trim().toLowerCase().replace(/^@/, '').slice(0, 64);
     const sort = SORTS[req.query.sort] ? req.query.sort : 'newest';
     const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 50, 1), 200);
@@ -772,6 +774,7 @@ function createRouter(store, prices) {
         uid: u.uid, created_at: u.created_at, telegram_id: tgIdOf(u.uid), telegram: profile,
         frozen: !!u.frozen, balances: u.balances, open_positions: u.open_positions, trades: u.trades,
         last_trade_at: u.last_trade_at || null,
+        tags: (metaAll[u.uid] && metaAll[u.uid].tags) || [], has_note: !!(metaAll[u.uid] && metaAll[u.uid].note),
         usdt: Number(u.balances.USDT || 0), equity: Number(equity.toDecimalPlaces(2).toString()),
       };
     });
@@ -779,8 +782,11 @@ function createRouter(store, prices) {
       users = users.filter((u) => String(u.telegram_id || u.uid).includes(q)
         || (u.telegram && ((u.telegram.username || '').toLowerCase().includes(q) || (u.telegram.first_name || '').toLowerCase().includes(q))));
     }
+    if (tagQ) users = users.filter((u) => u.tags.some((t) => t.toLowerCase() === tagQ));
+    const tagCounts = {};
+    for (const u of users) for (const t of u.tags) tagCounts[t] = (tagCounts[t] || 0) + 1;
     users.sort(SORTS[sort]);
-    res.json({ total: users.length, users: users.slice(offset, offset + limit) });
+    res.json({ total: users.length, users: users.slice(offset, offset + limit), tags: Object.keys(tagCounts).sort() });
   }));
 
   // Everything about one user in one call (the admin "user card").
@@ -809,7 +815,44 @@ function createRouter(store, prices) {
       created_at: account.created_at, frozen: !!account.frozen, frozen_reason: account.frozen_reason || null,
       balances, equity: equity.toDecimalPlaces(2).toString(), realized_pnl_recent: realized.toString(),
       positions, orders: openOrders, trades, ledger, closed,
+      meta: await store.getUserMeta(uid),
     });
+  }));
+
+  // Tags + private note on a user (admin-only; never shown to the user).
+  const TAG_RE = /^[\p{L}\p{N} _\-+./]{1,24}$/u;
+  function cleanTags(input) {
+    if (!Array.isArray(input) || input.length > 8) return null;
+    const seen = new Set();
+    const out = [];
+    for (const raw of input) {
+      const t = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+      if (!t) continue;
+      if (!TAG_RE.test(t)) return null;
+      const k = t.toLowerCase();
+      if (!seen.has(k)) { seen.add(k); out.push(t); }
+    }
+    return out;
+  }
+  router.post('/admin/user/meta', asyncHandler(async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const uid = normalizeTargetUid(req.body && req.body.uid);
+    if (!/^tg:\d{1,15}$/.test(uid)) return res.status(400).json({ error: 'uid must be a numeric Telegram id' });
+    const tags = cleanTags(req.body.tags);
+    if (!tags) return res.status(400).json({ error: 'Up to 8 tags, each 1-24 letters, numbers or - _ . / +' });
+    let note = req.body.note == null ? '' : String(req.body.note);
+    if (note.length > 500) return res.status(400).json({ error: 'Note is limited to 500 characters' });
+    note = note.trim() || null;
+    const meta = await store.setUserMeta(uid, { tags, note }, admin.uid);
+    if (!meta) return res.status(404).json({ error: 'account not found' });
+    res.json({ uid, meta });
+  }));
+
+  router.get('/admin/alerts', asyncHandler(async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    res.json({ alerts: alerts.list(50) });
   }));
 
   router.post('/admin/freeze', asyncHandler(async (req, res) => {

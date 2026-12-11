@@ -129,3 +129,16 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS frozen BOOLEAN NOT NULL DEFAULT fa
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS frozen_reason TEXT;
 CREATE INDEX IF NOT EXISTS idx_audit_id ON admin_audit (id DESC);
 CREATE INDEX IF NOT EXISTS idx_trades_created ON trades (created_at DESC);
+
+-- ---- v3.3: admin tags + private note per user -----------------------------------
+CREATE TABLE IF NOT EXISTS user_meta (
+  uid        TEXT PRIMARY KEY REFERENCES accounts(uid) ON DELETE CASCADE,
+  tags       TEXT[] NOT NULL DEFAULT '{}',
+  note       TEXT,
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_user_meta_tags ON user_meta USING GIN (tags);
+
+-- ---- v3.3: exit price on closed positions (for the share card) -------------------
+ALTER TABLE futures_positions ADD COLUMN IF NOT EXISTS close_price NUMERIC(36,18);

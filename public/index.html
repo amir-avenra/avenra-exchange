@@ -10,7 +10,9 @@
 <link rel="stylesheet" href="/css/style.css?v=__APP_VERSION__">
 <link rel="stylesheet" href="/css/polish.css?v=__APP_VERSION__">
 <link rel="stylesheet" href="/css/theme.css?v=__APP_VERSION__">
+<link rel="stylesheet" href="/css/light.css?v=__APP_VERSION__">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="/js/theme-switch.js?v=__APP_VERSION__"></script>
 </head>
 <body data-view="home">
 <div class="aurora" aria-hidden="true"><i class="b1"></i><i class="b2"></i><i class="b3"></i><span class="grain"></span></div>
@@ -33,7 +35,7 @@
     </div>
     <div class="glass home-value-card">
       <span class="stat-label">Total Asset Value</span>
-      <b class="home-total" id="home-total-value">—</b>
+      <b class="home-total skel" id="home-total-value">$00,000.00</b>
       <span class="home-pnl">Today's PNL: <b id="home-today-pnl" class="up">—</b></span>
       <div class="hist" id="home-hist" aria-label="Portfolio value over time">
         <div class="hist-top"><span class="hist-chg" id="hist-chg">—</span>
@@ -55,7 +57,7 @@
     <div class="panel glass alloc hidden" id="home-alloc"><h3>Allocation</h3><div class="alloc-bar"></div><div class="alloc-legend"></div></div>
     <div class="panel glass">
       <h3>Top movers · 24h</h3>
-      <div id="home-trending"><p class="empty">Loading…</p></div>
+      <div id="home-trending"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div>
     </div>
   </section>
 
@@ -71,14 +73,14 @@
       <h3>Balances</h3>
       <table class="wallet-table">
         <thead><tr><th>Asset</th><th>Balance</th><th>Price</th><th>Value</th></tr></thead>
-        <tbody id="wallet-body"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
+        <tbody id="wallet-body"><tr class="skel-tr"><td colspan="4"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></td></tr></tbody>
       </table>
       <button class="more-btn hidden" id="wallet-more" type="button"></button>
     </div>
     <div class="panel glass">
       <h3>History</h3>
       <div class="chip-row" id="ledger-filter"><button class="chip active" data-a="">All</button><button class="chip" data-a="USDT">USDT</button><button class="chip" data-a="BTC">BTC</button><button class="chip" data-a="ETH">ETH</button></div>
-      <div id="ledger-list"><p class="empty">Loading…</p></div>
+      <div id="ledger-list"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div>
     </div>
     <p class="note">Balances are credited by the admin. Every change is listed in History.</p>
   </section>
@@ -98,10 +100,14 @@
       </div>
       <h3 style="margin-top:14px;">Settings</h3>
       <label class="switch-row"><span>Confirm orders before sending<small>Shows a summary of cost, fee and liquidation price first.</small></span><input type="checkbox" id="set-confirm" checked></label>
+      <div class="switch-row" style="display:block"><span>Appearance<small>Auto follows Telegram or your phone.</small></span>
+        <div class="theme-pick" id="theme-pick" role="group" aria-label="Appearance">
+          <button type="button" data-theme-set="dark"><i></i>Dark</button><button type="button" data-theme-set="light"><i></i>Light</button><button type="button" data-theme-set="auto"><i></i>Auto</button>
+        </div></div>
       <h3 style="margin-top:14px;">Balances</h3>
-      <div id="profile-balances"><p class="empty">Loading…</p></div>
+      <div id="profile-balances"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div>
       <h3 style="margin-top:14px;">Activity</h3>
-      <div id="profile-stats" class="stat-grid"><p class="empty">Loading…</p></div>
+      <div id="profile-stats" class="stat-grid"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div>
     </div>
   </section>
 
@@ -387,14 +393,19 @@
     <div class="table-wrap">
     <table>
       <thead><tr><th>Pair</th><th>Side</th><th>Type</th><th>Price</th><th>Qty</th><th></th></tr></thead>
-      <tbody id="open-orders-body"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+      <tbody id="open-orders-body"><tr class="skel-tr"><td colspan="6"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></td></tr></tbody>
     </table>
     </div>
   </div>
 
   <div class="panel">
     <h3>Futures Positions</h3>
-    <div id="positions-list"><p class="empty">Loading…</p></div>
+    <div id="positions-list"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div>
+  </div>
+
+  <div class="panel hidden" id="closed-panel">
+    <h3>Recently closed</h3>
+    <div id="closed-list"></div>
   </div>
 
   <div class="panel">
@@ -402,7 +413,7 @@
     <div class="table-wrap">
     <table>
       <thead><tr><th>Time</th><th>Side</th><th>Price</th><th>Qty</th><th>Fee</th><th>PnL</th></tr></thead>
-      <tbody id="trade-history-body"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+      <tbody id="trade-history-body"><tr class="skel-tr"><td colspan="6"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></td></tr></tbody>
     </table>
     </div>
   </div>
@@ -422,7 +433,8 @@
     </div>
 
     <div class="atab" id="at-overview">
-      <div id="admin-stats" class="kpis"><p class="empty">Loading…</p></div>
+      <div id="admin-stats" class="kpis"><div class="skel-kpis" role="status" aria-label="Loading"><i></i><i></i><i></i><i></i></div></div>
+      <div class="panel glass" id="admin-alerts-panel"><h3>Alerts</h3><div id="admin-alerts"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div></div>
       <div class="panel glass" id="admin-feed-panel"><h3>Price feed</h3><div id="admin-feed" class="feed"></div></div>
       <div class="panel glass">
         <h3>Move funds</h3>
@@ -442,7 +454,8 @@
       <div class="panel glass">
         <div class="search"><input id="admin-search" type="search" placeholder="Search ID, @username or name" autocomplete="off"></div>
         <div class="chip-row" id="admin-sort"><button class="chip active" data-s="newest">Newest</button><button class="chip" data-s="equity">Equity</button><button class="chip" data-s="usdt">USDT</button><button class="chip" data-s="trades">Trades</button><button class="chip" data-s="active">Recent</button></div>
-        <div id="admin-users"><p class="empty">Loading…</p></div>
+        <div class="chip-row" id="admin-tagfilter"></div>
+        <div id="admin-users"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div>
       </div>
     </div>
 
@@ -450,12 +463,12 @@
       <div class="panel glass">
         <h3>Open positions · live</h3>
         <p class="muted" style="margin:0 0 8px;">Every open position with its live chart. Trade reports also arrive as Telegram messages.</p>
-        <div id="admin-positions"><p class="empty">Loading…</p></div>
+        <div id="admin-positions"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div>
       </div>
     </div>
 
     <div class="atab hidden" id="at-audit">
-      <div class="panel glass"><h3>Audit log</h3><div id="admin-audit"><p class="empty">Loading…</p></div></div>
+      <div class="panel glass"><h3>Audit log</h3><div id="admin-audit"><div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i></div></div></div>
     </div>
   </section>
 </main>
@@ -468,6 +481,7 @@
 <script src="/js/lightweight-charts.standalone.production.js?v=__APP_VERSION__"></script>
 <script src="/js/common.js?v=__APP_VERSION__"></script>
 <script src="/js/polish.js?v=__APP_VERSION__"></script>
+<script src="/js/share-card.js?v=__APP_VERSION__"></script>
 <script src="/js/app.js?v=__APP_VERSION__"></script>
 <script src="/js/admin-panel.js?v=__APP_VERSION__"></script>
 <script src="/js/home.js?v=__APP_VERSION__"></script>

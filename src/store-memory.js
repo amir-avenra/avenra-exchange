@@ -161,6 +161,7 @@ function createMemoryStore() {
     p.status = status;
     p.close_reason = reason || status;
     p.realized_pnl = String(realized);
+    p.close_price = trade && trade.price != null ? String(trade.price) : null;
     p.closed_at = now();
     if (D(credit).gt(0)) mv(p.uid, 'USDT', D(credit), status === 'liquidated' ? 'liquidation' : 'futures_close', p.id);
     const t = _trade({ uid: p.uid, ...trade });
@@ -183,6 +184,23 @@ function createMemoryStore() {
     a.frozen_reason = frozen ? (reason || null) : null;
     audit(actor, frozen ? 'freeze' : 'unfreeze', { uid, reason: reason || null });
     return { uid, frozen: a.frozen, frozen_reason: a.frozen_reason };
+  }
+
+  const userMeta = new Map(); // uid -> { tags, note, updated_by, updated_at }
+  async function getUserMeta(uid) {
+    return { ...(userMeta.get(uid) || { tags: [], note: null, updated_by: null, updated_at: null }) };
+  }
+  async function setUserMeta(uid, { tags, note }, actor) {
+    if (!accounts.has(uid)) return null;
+    const m = { tags: [...tags], note: note || null, updated_by: actor || null, updated_at: now() };
+    userMeta.set(uid, m);
+    audit(actor, 'user_meta', { uid, tags: m.tags, note: m.note ? m.note.slice(0, 80) : null });
+    return { ...m };
+  }
+  async function listUserMeta() {
+    const out = {};
+    for (const [uid, m] of userMeta) if (m.tags.length || m.note) out[uid] = { tags: [...m.tags], note: m.note };
+    return out;
   }
 
   async function auditLog(limit = 100) {
@@ -253,7 +271,7 @@ function createMemoryStore() {
   }
 
   async function audit(actor, action, detail) { audits.push({ at: now(), actor, action, detail }); if (audits.length > 500) audits.shift(); }
-  Object.assign(extra, { setFrozen, auditLog, marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, audit, async ping() { return true; }, async close() {} });
+  Object.assign(extra, { getUserMeta, setUserMeta, listUserMeta, setFrozen, auditLog, marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, audit, async ping() { return true; }, async close() {} });
 
 
   const store = {

@@ -17,6 +17,9 @@
   let creditDir = 'credit';
   let wired = false;
   let searchDebounce = null;
+  let userTag = '';
+  let sheetTags = []; // tags being edited in the open user card
+  const PRESET_TAGS = ['VIP', 'Watch', 'Suspicious'];
 
   const $ = (id) => document.getElementById(id);
   const el = $;
@@ -58,6 +61,18 @@
     } catch (err) {
       el('admin-stats').innerHTML = `<p class="empty">${esc(err.message)}</p>`;
     }
+  }
+
+  const LEVEL_ICON = { critical: '🚨', warn: '⚠️', info: 'ℹ️' };
+  async function loadAlerts() {
+    const box = el('admin-alerts');
+    if (!box) return;
+    try {
+      const d = await api('/api/admin/alerts');
+      box.innerHTML = d.alerts.length ? d.alerts.slice(0, 12).map((a) =>
+        `<div class="alert-row ${esc(a.level)}"><span class="al-ic" aria-hidden="true">${LEVEL_ICON[a.level] || ''}</span><div><b>${esc(a.title)}</b><small>${esc(a.detail)}</small></div><time>${ago(a.ts)}</time></div>`
+      ).join('') : '<p class="empty">No alerts. You will also get a Telegram message when one fires.</p>';
+    } catch (err) { box.innerHTML = `<p class="empty">${esc(err.message)}</p>`; }
   }
 
   function renderHealth(h) {
@@ -126,16 +141,22 @@
     try {
       const qs = new URLSearchParams({ sort: userSort, limit: '100' });
       if (userQuery) qs.set('q', userQuery);
+      if (userTag) qs.set('tag', userTag);
       const d = await api('/api/admin/users?' + qs);
+      const tf = el('admin-tagfilter');
+      if (tf) {
+        const all = new Set([...(d.tags || []), ...(userTag ? [userTag] : [])]);
+        tf.innerHTML = all.size ? [`<button class="chip${userTag ? '' : ' active'}" data-tag="">All tags</button>`, ...[...all].sort().map((t) => `<button class="chip${t.toLowerCase() === userTag.toLowerCase() ? ' active' : ''}" data-tag="${esc(t)}">${esc(t)}</button>`)].join('') : '';
+      }
       if (!d.users.length) {
-        box.innerHTML = `<p class="empty">${userQuery ? 'No user matches that search.' : 'No users yet.'}</p>`;
+        box.innerHTML = `<p class="empty">${userQuery || userTag ? 'No user matches.' : 'No users yet.'}</p>`;
         return;
       }
       box.innerHTML = `<p class="muted count">${fmtNum(d.total, 0)} user${d.total === 1 ? '' : 's'}${d.total > d.users.length ? ` · showing ${d.users.length}` : ''}</p>` +
         d.users.map((u) => {
           const name = tgOf(u);
           return `<button class="urow${u.frozen ? ' is-frozen' : ''}" data-user="${esc(u.uid)}">
-            <span class="u-main"><b>${esc(String(u.telegram_id || u.uid))}</b>${name ? `<em>${esc(name)}</em>` : ''}${u.frozen ? '<i class="tag bad">frozen</i>' : ''}</span>
+            <span class="u-main"><b>${esc(String(u.telegram_id || u.uid))}</b>${name ? `<em>${esc(name)}</em>` : ''}${(u.frozen || (u.tags || []).length || u.has_note) ? `<span class="u-tags">${u.frozen ? '<i class="tag bad">frozen</i>' : ''}${(u.tags || []).slice(0, 3).map((t) => `<i class="tag">${esc(t)}</i>`).join('')}${u.has_note ? '<i class="tag has-note" title="Has a note">note</i>' : ''}</span>` : ''}</span>
             <span class="u-nums"><b>${fmtUsd(u.equity)}</b><small>${u.open_positions} open · ${u.trades} trades · ${ago(u.last_trade_at)}</small></span>
           </button>`;
         }).join('');
@@ -172,15 +193,29 @@
     s.classList.remove('hidden');
     document.body.classList.add('sheet-open');
     const box = el('admin-sheet-content');
-    if (!box.dataset.uid || box.dataset.uid !== uid) box.innerHTML = '<p class="empty">Loading…</p>';
+    if (!box.dataset.uid || box.dataset.uid !== uid) box.innerHTML = '<div class="skel-rows" role="status" aria-label="Loading"><i></i><i></i><i></i><i></i></div>';
     box.dataset.uid = uid;
     try {
       const d = await api('/api/admin/user?uid=' + encodeURIComponent(uid));
       if (sheetUid !== uid) return; // closed or switched meanwhile
+      sheetTags = ((d.meta && d.meta.tags) || []).slice();
       box.innerHTML = userCardHtml(d);
     } catch (err) {
       box.innerHTML = `<p class="empty">${esc(err.message)}</p><button class="mini-btn neutral" data-sheet-close>Close</button>`;
     }
+  }
+
+  function tagEditHtml() {
+    return sheetTags.length ? sheetTags.map((t, i) => `<span class="tag-pill">${esc(t)}<button type="button" data-rm-tag="${i}" aria-label="Remove tag ${esc(t)}">×</button></span>`).join('') : '<span class="muted">No tags yet</span>';
+  }
+  function addSheetTag(raw) {
+    const t = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!t) return;
+    if (sheetTags.length >= 8) return toast('Up to 8 tags', 'err');
+    if (sheetTags.some((x) => x.toLowerCase() === t.toLowerCase())) return;
+    sheetTags.push(t);
+    const box = el('sheet-tags');
+    if (box) box.innerHTML = tagEditHtml();
   }
 
   function userCardHtml(d) {
@@ -229,6 +264,12 @@
       </div>
       <input id="sheet-note" type="text" maxlength="200" placeholder="Note (audit log)">
       <button class="submit buy" data-sheet-credit>Apply</button>
+      <h4>Tags &amp; private note</h4>
+      <div class="tag-edit" id="sheet-tags">${tagEditHtml()}</div>
+      <div class="tag-add"><input id="sheet-tag-input" type="text" maxlength="24" placeholder="Add a tag (Enter)"><div class="chip-row">${PRESET_TAGS.map((t) => `<button class="chip" type="button" data-add-tag="${t}">+ ${t}</button>`).join('')}</div></div>
+      <textarea id="sheet-note-text" maxlength="500" rows="3" placeholder="Private note (only admins see it)">${esc((d.meta && d.meta.note) || '')}</textarea>
+      <button class="mini-btn neutral" type="button" data-save-meta>Save tags &amp; note</button>
+      ${d.meta && d.meta.updated_at ? `<p class="muted meta-by">Last edited ${ago(d.meta.updated_at)}${d.meta.updated_by ? ' by ' + esc(String(d.meta.updated_by).replace('tg:', '')) : ''}</p>` : ''}
       <h4>Open positions (${(d.positions || []).length})</h4>${pos}
       <h4>Open orders (${(d.orders || []).length})</h4>${ord}
       <h4>Recent trades</h4>${trades}
@@ -240,6 +281,15 @@
     if (t.closest('[data-sheet-close]')) return closeSheet();
     const uid = sheetUid;
     const act = async (fn) => { try { await fn(); } catch (err) { toast(err.message, 'err'); } if (uid && sheetUid === uid) openUser(uid); loadOverview(); };
+    const addT = t.closest('[data-add-tag]');
+    if (addT) return addSheetTag(addT.dataset.addTag);
+    const rmT = t.closest('[data-rm-tag]');
+    if (rmT) { sheetTags.splice(Number(rmT.dataset.rmTag), 1); el('sheet-tags').innerHTML = tagEditHtml(); return; }
+    if (t.closest('[data-save-meta]')) {
+      const pending = el('sheet-tag-input');
+      if (pending && pending.value.trim()) { addSheetTag(pending.value); pending.value = ''; }
+      return act(async () => { await api('/api/admin/user/meta', { method: 'POST', body: JSON.stringify({ uid, tags: sheetTags, note: el('sheet-note-text').value }) }); toast('Saved'); loadUsers(); });
+    }
     const fc = t.closest('[data-force-close]');
     if (fc) {
       if (!confirm('Force-close this position at the current mark price?')) return;
@@ -263,7 +313,7 @@
   }
 
   // ---- audit -------------------------------------------------------------
-  const AUDIT_LABEL = { credit: 'Credited', debit: 'Debited', admin_credit: 'Moved funds', freeze: 'Froze account', unfreeze: 'Unfroze account', force_close: 'Force-closed position', cancel_order: 'Cancelled order' };
+  const AUDIT_LABEL = { credit: 'Credited', debit: 'Debited', admin_credit: 'Moved funds', freeze: 'Froze account', user_meta: 'Edited tags or note', unfreeze: 'Unfroze account', force_close: 'Force-closed position', cancel_order: 'Cancelled order' };
   async function loadAudit() {
     const box = el('admin-audit');
     try {
@@ -278,6 +328,12 @@
       box.innerHTML = `<p class="empty">${esc(err.message)}</p>`;
     }
   }
+
+  const chartCols = () => (window.Theme ? window.Theme.colors() : { text: '#848e9c', grid: 'rgba(255,255,255,.04)', border: 'rgba(255,255,255,.08)' });
+  if (window.Theme) window.Theme.onChange(() => {
+    const c = chartCols();
+    charts.forEach((rec) => { try { rec.chart.applyOptions({ layout: { textColor: c.text }, grid: { vertLines: { color: c.grid }, horzLines: { color: c.grid } }, rightPriceScale: { borderColor: c.border }, timeScale: { borderColor: c.border } }); } catch { /* disposed */ } });
+  });
 
   // ---- live open positions (with a mini live chart each) ------------------
   // Every position chart has its OWN timeframe (the admin's choice per
@@ -365,10 +421,10 @@
       const chart = LightweightCharts.createChart(host, {
         width: host.clientWidth || 320,
         height: 140,
-        layout: { background: { type: 'solid', color: 'transparent' }, textColor: '#848e9c', fontSize: 10 },
-        grid: { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
-        rightPriceScale: { borderColor: 'rgba(255,255,255,0.08)' },
-        timeScale: { borderColor: 'rgba(255,255,255,0.08)', timeVisible: false },
+        layout: { background: { type: 'solid', color: 'transparent' }, textColor: chartCols().text, fontSize: 10 },
+        grid: { vertLines: { color: chartCols().grid }, horzLines: { color: chartCols().grid } },
+        rightPriceScale: { borderColor: chartCols().border },
+        timeScale: { borderColor: chartCols().border, timeVisible: false },
       });
       const series = chart.addCandlestickSeries({
         upColor: '#0ecb81', downColor: '#f6465d',
@@ -520,7 +576,7 @@
   }
 
   function refreshTab() {
-    if (tab === 'overview') loadOverview();
+    if (tab === 'overview') { loadOverview(); loadAlerts(); }
     else if (tab === 'users') loadUsers();
     else if (tab === 'positions') loadPositions();
     else if (tab === 'audit') loadAudit();
@@ -550,6 +606,7 @@
       el('admin-sort').querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c === b));
       loadUsers();
     });
+    el('admin-tagfilter').addEventListener('click', (e) => { const b = e.target.closest('[data-tag]'); if (!b) return; userTag = b.dataset.tag; loadUsers(); });
     el('admin-users').addEventListener('click', (e) => { const r = e.target.closest('[data-user]'); if (r) openUser(r.dataset.user); });
     el('admin-positions').addEventListener('click', async (e) => {
       const tfb = e.target.closest('[data-pos-tf]');
@@ -567,7 +624,10 @@
       }
     });
     window.addEventListener('resize', fitCharts);
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeSheet();
+      if (e.key === 'Enter' && e.target && e.target.id === 'sheet-tag-input') { e.preventDefault(); addSheetTag(e.target.value); e.target.value = ''; }
+    });
     // asset list comes from the shared ASSETS constant, so new markets are creditable automatically
     el('admin-credit-asset').innerHTML = ASSETS.map((a) => `<option>${a}</option>`).join('');
     setCreditDir('credit');
@@ -582,7 +642,7 @@
       setTab(tab);
       stopTimers();
       // Overview is always refreshed (feeds the health chip); positions poll faster.
-      timers.push(setInterval(() => { if (tab === 'overview') loadOverview(); else if (tab === 'users') loadUsers(); }, 15000));
+      timers.push(setInterval(() => { if (tab === 'overview') { loadOverview(); loadAlerts(); } else if (tab === 'users') loadUsers(); }, 15000));
       timers.push(setInterval(() => { if (tab === 'positions') loadPositions(); }, 5000));
     },
     leave() {

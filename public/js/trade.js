@@ -114,13 +114,22 @@
     }
   }
 
+  // Chart colours follow the theme (window.Theme, theme-switch.js).
+  function chartTheme() { return window.Theme ? window.Theme.colors() : { chartBg: '#0e0e12', text: '#c9ccd6', grid: 'rgba(255,255,255,.06)', border: 'rgba(255,255,255,.12)' }; }
+  function applyChartTheme() {
+    const t = chartTheme();
+    const o = { layout: { background: { color: t.chartBg }, textColor: t.text }, grid: { vertLines: { color: t.grid }, horzLines: { color: t.grid } }, timeScale: { borderColor: t.border }, rightPriceScale: { borderColor: t.border } };
+    try { if (chart) chart.applyOptions(o); if (macdChart) macdChart.applyOptions(o); } catch { /* chart disposed */ }
+  }
+  if (window.Theme) window.Theme.onChange(applyChartTheme);
+
   function initChartInner(el) {
     chart = LightweightCharts.createChart(el, {
       width: el.clientWidth,
       height: el.clientHeight || 320,
-      layout: { background: { color: '#12161c' }, textColor: '#d1d4dc', fontSize: 12 },
-      grid: { vertLines: { color: 'rgba(42,46,57,0.5)' }, horzLines: { color: 'rgba(42,46,57,0.5)' } },
-      timeScale: { timeVisible: true, secondsVisible: false, borderColor: '#2a2e39', rightOffset: 5 },
+      layout: { background: { color: chartTheme().chartBg }, textColor: chartTheme().text, fontSize: 12 },
+      grid: { vertLines: { color: chartTheme().grid }, horzLines: { color: chartTheme().grid } },
+      timeScale: { timeVisible: true, secondsVisible: false, borderColor: chartTheme().border, rightOffset: 5 },
       // Chart settings exactly like KCEX (TradingView chart): auto-scale ON
       // by default — zooming refits the price axis to the visible candles.
       // The Auto toggle freezes the axis (manual mode); Log/% switch the
@@ -168,10 +177,10 @@
     macdChart = LightweightCharts.createChart(macdEl, {
       width: macdEl.clientWidth || el.clientWidth,
       height: macdEl.clientHeight || 110,
-      layout: { background: { color: '#12161c' }, textColor: '#d1d4dc', fontSize: 11 },
-      grid: { vertLines: { color: 'rgba(42,46,57,0.5)' }, horzLines: { color: 'rgba(42,46,57,0.5)' } },
-      timeScale: { timeVisible: true, secondsVisible: false, borderColor: '#2a2e39' },
-      rightPriceScale: { borderColor: '#2a2e39' },
+      layout: { background: { color: chartTheme().chartBg }, textColor: chartTheme().text, fontSize: 11 },
+      grid: { vertLines: { color: chartTheme().grid }, horzLines: { color: chartTheme().grid } },
+      timeScale: { timeVisible: true, secondsVisible: false, borderColor: chartTheme().border },
+      rightPriceScale: { borderColor: chartTheme().border },
     });
     macdHist = macdChart.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false });
     macdDif = macdChart.addLineSeries({ color: '#2962ff', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
@@ -1586,6 +1595,29 @@
       // positions are NOT rendered here anymore — a close records a
       // trade, so the position leaves this list and shows up in Trade
       // History instead (see /api/futures/close + refreshTrades).
+      // Recently closed (last 5) — each one can be turned into a share card.
+      {
+        const panel = document.getElementById('closed-panel');
+        const list = document.getElementById('closed-list');
+        const closed = (data.closed || []).filter((p) => p.close_price != null).slice(0, 5);
+        panel.classList.toggle('hidden', !closed.length);
+        list.innerHTML = closed.map((p) => {
+          const margin = Number(p.margin) || 0;
+          const pnl = Number(p.realized_pnl) || 0;
+          const roe = margin ? (pnl / margin) * 100 : 0;
+          const liq = p.status === 'liquidated';
+          return `<div class="closed-row">
+            <div class="cr-main"><b>${p.symbol.replace('USDT', '/USDT')}</b> <span class="side-badge ${p.side === 'long' ? 'long' : 'short'}">${p.side.toUpperCase()} ${p.leverage}x</span>${liq ? ' <i class="tag bad">liquidated</i>' : ''}
+              <small>${fmtPrice(p.symbol, p.entry_price)} → ${fmtPrice(p.symbol, p.close_price)}</small></div>
+            <div class="cr-nums"><b class="${pnl >= 0 ? 'up' : 'down'}">${roe >= 0 ? '+' : ''}${roe.toFixed(2)}%</b><small class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : '−'}${fmtUsd(Math.abs(pnl))}</small></div>
+            <button class="mini-btn" data-share-closed="${p.id}" aria-label="Share result">Share</button>
+          </div>`;
+        }).join('');
+        list.querySelectorAll('[data-share-closed]').forEach((btn) => btn.addEventListener('click', () => {
+          const pos = closed.find((x) => String(x.id) === btn.dataset.shareClosed);
+          if (pos && window.ShareCard) window.ShareCard.open(pos);
+        }));
+      }
       const el = document.getElementById('positions-list');
       const open = data.open || [];
       if (!open.length) {
@@ -1599,6 +1631,7 @@
           <div class="pos-head">
             <div class="pos-who"><b>${p.symbol.replace('USDT', '/USDT')}</b></div>
             <span class="side-badge ${p.side === 'long' ? 'long' : 'short'}">${p.side.toUpperCase()} ${p.leverage}x</span>
+            <button class="mini-btn" data-share-pos="${p.id}" aria-label="Share result">Share</button>
             <button class="mini-btn" data-protect-pos="${p.id}" title="Take-profit / stop-loss">TP/SL</button>
             <button class="mini-btn" data-close-pos="${p.id}">Close</button>
           </div>
@@ -1607,13 +1640,17 @@
             <div class="pos-num"><span>Mark</span><b>${p.mark_price ? fmtPrice(p.symbol, p.mark_price) : '—'}</b></div>
             <div class="pos-num"><span>Liq. price</span><b class="liq">${fmtPrice(p.symbol, p.liquidation_price)}</b></div>
             <div class="pos-num"><span>Qty</span><b>${fmtQty(p.symbol, p.qty)}</b></div>
-            <div class="pos-num"><span>uPnL</span><b class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : ''}${fmtUsd(pnl)}</b></div>
+            <div class="pos-num"><span>uPnL</span><b class="${pnl >= 0 ? 'up' : 'down'}">${pnl >= 0 ? '+' : '−'}${fmtUsd(Math.abs(pnl))}</b></div>
             <div class="pos-num"><span>ROE</span><b class="${roe >= 0 ? 'up' : 'down'}">${roe >= 0 ? '+' : ''}${roe.toFixed(2)}%</b></div>
             <div class="pos-num"><span>Take-profit</span><b class="up">${p.tp_price ? fmtPrice(p.symbol, p.tp_price) : '—'}</b></div>
             <div class="pos-num"><span>Stop-loss</span><b class="down">${p.sl_price ? fmtPrice(p.symbol, p.sl_price) : '—'}</b></div>
           </div>
         </div>`;
       }).join('');
+      el.querySelectorAll('[data-share-pos]').forEach((btn) => btn.addEventListener('click', () => {
+        const pos = open.find((x) => String(x.id) === btn.dataset.sharePos);
+        if (pos && window.ShareCard) window.ShareCard.open(pos);
+      }));
       el.querySelectorAll('[data-protect-pos]').forEach((btn) => btn.addEventListener('click', () => {
         const pos = open.find((x) => String(x.id) === btn.dataset.protectPos);
         if (pos && window.Polish) window.Polish.protectSheet(pos, state.lastPrice);

@@ -67,9 +67,9 @@ input, select { font-family: inherit; }
 @keyframes drift-a { from { transform: translate(0, 0); } to { transform: translate(-46px, 34px); } }
 @keyframes drift-b { from { transform: translate(0, 0); } to { transform: translate(40px, -30px); } }
 .glass {
-  background: rgba(255, 255, 255, .045);
+  background: rgba(var(--fg), .045);
   backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, .09);
+  border: 1px solid rgba(var(--fg), .09);
 }
 .home-value-card {
   margin: 12px; padding: 18px 16px; border-radius: 16px;
@@ -317,7 +317,7 @@ main > .panel, #trade-view > .panel, #admin-view > .panel { margin: 12px 12px 0;
 .seg button.sell-on { background: var(--red); color: #2b060a; border-color: var(--red); }
 .seg button.long-on { background: var(--green); color: #06281c; border-color: var(--green); }
 .seg button.short-on { background: var(--red); color: #2b060a; border-color: var(--red); }
-.seg button.type-on { background: rgba(255,255,255,.1); color: var(--text); border-color: var(--border); }
+.seg button.type-on { background: rgba(var(--fg),.1); color: var(--text); border-color: var(--border); }
 
 .field { margin-bottom: 10px; }
 .field label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
@@ -333,7 +333,7 @@ main > .panel, #trade-view > .panel, #admin-view > .panel { margin: 12px 12px 0;
   flex: 1; background: var(--panel-2); border: 1px solid var(--border);
   color: var(--muted); border-radius: 6px; padding: 4px 0; font-size: 12px;
 }
-.pct-row button.type-on { background: rgba(255,255,255,.1); color: var(--text); border-color: var(--border); }
+.pct-row button.type-on { background: rgba(var(--fg),.1); color: var(--text); border-color: var(--border); }
 .info-line { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; padding: 2px 0; }
 .info-line b { color: var(--text); font-weight: 600; }
 .submit {
@@ -459,7 +459,7 @@ main.show-admin > *:not(#admin-view) { display: none; }
    below, tabular numbers so every column lines up. */
 .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .stat-card {
-  background: rgba(255, 255, 255, .03); border: 1px solid var(--border);
+  background: rgba(var(--fg), .03); border: 1px solid var(--border);
   border-radius: 12px; padding: 12px 14px;
   display: flex; flex-direction: column; gap: 4px; min-width: 0;
 }
@@ -473,7 +473,7 @@ main.show-admin > *:not(#admin-view) { display: none; }
 .credit-grid .field input, .credit-grid .field select { width: 100%; height: 38px; box-sizing: border-box; }
 /* Open positions: one card per position, numbers in a fixed 3-column
    grid (label on top, value below), live mini chart underneath. */
-.pos-card { border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 12px; background: rgba(255, 255, 255, .02); }
+.pos-card { border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 12px; background: rgba(var(--fg), .02); }
 .pos-card:last-child { margin-bottom: 0; }
 .pos-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .pos-who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }

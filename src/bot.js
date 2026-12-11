@@ -214,6 +214,16 @@ function formatTradeAlert(ev) {
   return null;
 }
 
+// Plain text to every admin (used by src/alerts.js). Best-effort, never throws.
+async function notifyAdmins(text) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chats = adminChatIds();
+  if (!token || !chats.length || !text) return;
+  for (const chat_id of chats) {
+    try { await callApi(token, 'sendMessage', { chat_id, text: rtlLines(String(text).split('\n')) }); } catch { /* best-effort */ }
+  }
+}
+
 async function notifyTrade(ev) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chats = adminChatIds();
@@ -229,4 +239,4 @@ async function notifyTrade(ev) {
   }
 }
 
-module.exports = { buildStartMessage, startBot, notifyTrade, formatTradeAlert, DEFAULT_MINI_APP_URL };
+module.exports = { buildStartMessage, startBot, notifyTrade, notifyAdmins, formatTradeAlert, DEFAULT_MINI_APP_URL };

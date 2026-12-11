@@ -179,8 +179,8 @@ function createPgStore(databaseUrl) {
     // Close/liquidate an OPEN position exactly once.
     async settlePosition(id, { uid, status, reason, credit, realized, trade }) {
       return withTx(async (c) => {
-        const params = [id, status, String(realized), reason || status];
-        let sql = `UPDATE futures_positions SET status = $2, realized_pnl = $3, close_reason = $4, closed_at = now()
+        const params = [id, status, String(realized), reason || status, trade && trade.price != null ? String(trade.price) : null];
+        let sql = `UPDATE futures_positions SET status = $2, realized_pnl = $3, close_reason = $4, close_price = $5, closed_at = now()
                    WHERE id = $1 AND status = 'open'`;
         if (uid) { params.push(uid); sql += ` AND uid = $${params.length}`; }
         const { rows } = await c.query(sql + ' RETURNING *', params);
@@ -215,6 +215,29 @@ function createPgStore(databaseUrl) {
           [actor, frozen ? 'freeze' : 'unfreeze', JSON.stringify({ uid, reason: reason || null })]);
         return rows[0];
       });
+    },
+
+    // ---- admin tags + note (user_meta) ----
+    async getUserMeta(uid) {
+      const { rows } = await pool.query('SELECT tags, note, updated_by, updated_at FROM user_meta WHERE uid = $1', [uid]);
+      return rows[0] || { tags: [], note: null, updated_by: null, updated_at: null };
+    },
+    async setUserMeta(uid, { tags, note }, actor) {
+      return withTx(async (c) => {
+        const ok = await c.query('SELECT 1 FROM accounts WHERE uid = $1', [uid]);
+        if (!ok.rows.length) return null;
+        const { rows } = await c.query(
+          `INSERT INTO user_meta (uid, tags, note, updated_by, updated_at) VALUES ($1,$2,$3,$4, now())
+           ON CONFLICT (uid) DO UPDATE SET tags = EXCLUDED.tags, note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = now()
+           RETURNING tags, note, updated_by, updated_at`, [uid, tags, note, actor || null]);
+        await c.query('INSERT INTO admin_audit (actor, action, detail) VALUES ($1,$2,$3)',
+          [actor, 'user_meta', JSON.stringify({ uid, tags, note: note ? note.slice(0, 80) : null })]);
+        return rows[0];
+      });
+    },
+    async listUserMeta() {
+      const { rows } = await pool.query("SELECT uid, tags, note FROM user_meta WHERE cardinality(tags) > 0 OR note IS NOT NULL");
+      return Object.fromEntries(rows.map((r) => [r.uid, { tags: r.tags, note: r.note }]));
     },
 
     async auditLog(limit = 100) {

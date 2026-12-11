@@ -8,6 +8,7 @@ const express = require('express');
 const { getStore } = require('./src/db');
 const prices = require('./src/prices');
 const engine = require('./src/engine');
+const alerts = require('./src/alerts');
 const { createRouter } = require('./src/routes');
 const { startBot } = require('./src/bot');
 
@@ -141,6 +142,7 @@ function startServer(store) {
     try {
       await prices.refresh();
       await engine.run(store, prices);
+      await alerts.tick({ prices, store });
     } catch (err) {
       console.error('[engine]', err.message);
     } finally {

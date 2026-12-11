@@ -582,5 +582,68 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     }
   });
 
+
+  await t('admin: user tags + private note (validation, filter, card, audit, 403 for users)', async () => {
+    const { store, router } = await setup();
+    const A = (m, path, o = {}) => call(router, m, path, { id: 999, ...o });
+    await store.ensureAccount('tg:2');
+    let r = await A('POST', '/admin/user/meta', { body: { uid: '1', tags: ['VIP', ' vip ', 'Watch  list', 'ویژه'], note: ' paid by bank transfer ' } });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(r.body.meta.tags, ['VIP', 'Watch list', 'ویژه'], 'deduped case-insensitively, whitespace collapsed');
+    assert.strictEqual(r.body.meta.note, 'paid by bank transfer');
+    assert.strictEqual((await A('POST', '/admin/user/meta', { body: { uid: '1', tags: ['<script>'], note: '' } })).status, 400, 'bad characters rejected');
+    assert.strictEqual((await A('POST', '/admin/user/meta', { body: { uid: '1', tags: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] } })).status, 400, 'max 8 tags');
+    assert.strictEqual((await A('POST', '/admin/user/meta', { body: { uid: '1', tags: [], note: 'x'.repeat(501) } })).status, 400, 'note limit');
+    assert.strictEqual((await A('POST', '/admin/user/meta', { body: { uid: '77', tags: [] } })).status, 404, 'unknown account');
+    assert.strictEqual((await call(router, 'POST', '/admin/user/meta', { id: 1, body: { uid: '1', tags: [] } })).status, 403);
+    r = await A('GET', '/admin/users', { query: { tag: 'vip' } });
+    assert.deepStrictEqual(r.body.users.map((u) => u.uid), ['tg:1'], 'tag filter is case-insensitive');
+    assert.ok(r.body.users[0].has_note && r.body.users[0].tags.includes('VIP'));
+    assert.ok(r.body.tags.includes('VIP'));
+    r = await A('GET', '/admin/user', { query: { uid: '1' } });
+    assert.strictEqual(r.body.meta.note, 'paid by bank transfer');
+    assert.ok((await store.auditLog(5)).some((a) => a.action === 'user_meta'));
+    // clearing
+    r = await A('POST', '/admin/user/meta', { body: { uid: '1', tags: [], note: '' } });
+    assert.deepStrictEqual(r.body.meta.tags, []); assert.strictEqual(r.body.meta.note, null);
+    assert.strictEqual((await A('GET', '/admin/users', { query: { tag: 'vip' } })).body.users.length, 0);
+  });
+
+  await t('alerts: big win, liquidation burst, stale feed + recovery, cooldown, feed endpoint', async () => {
+    const alerts = require('../src/alerts');
+    const { router } = await setup();
+    alerts.reset();
+    const sent = [];
+    alerts.setSender((txt) => { sent.push(txt); });
+    const T0 = 1_700_000_000_000;
+    // big win
+    alerts.onTrade({ type: 'futures_close', uid: 'tg:1', user: '1', symbol: 'BTCUSDT', side: 'long', leverage: 20, margin: '100', realized_pnl: '700', reason: 'tp' }, T0);
+    alerts.onTrade({ type: 'futures_close', uid: 'tg:1', user: '1', symbol: 'BTCUSDT', side: 'long', leverage: 20, margin: '100', realized_pnl: '900', reason: 'tp' }, T0 + 1000);
+    assert.strictEqual(alerts.list().filter((a) => a.kind === 'big_win').length, 1, 'cooldown: one message per user per window');
+    alerts.onTrade({ type: 'futures_close', uid: 'tg:2', user: '2', symbol: 'ETHUSDT', side: 'short', leverage: 5, margin: '1000', realized_pnl: '80', reason: 'manual' }, T0 + 2000);
+    assert.strictEqual(alerts.list().filter((a) => a.kind === 'big_win').length, 1, 'a normal win does not alert');
+    alerts.onTrade({ type: 'futures_close', uid: 'tg:3', user: '3', symbol: 'ETHUSDT', side: 'short', leverage: 5, margin: '1000', realized_pnl: '9000', reason: 'admin' }, T0 + 3000);
+    assert.strictEqual(alerts.list().filter((a) => a.kind === 'big_win').length, 1, 'admin force-close never alerts');
+    // liquidation burst: 3 within the window
+    for (let i = 0; i < 3; i++) alerts.onTrade({ type: 'futures_liquidated', uid: 'tg:' + (10 + i), user: String(10 + i), symbol: 'BTCUSDT', side: 'long', leverage: 50 }, T0 + 10000 + i * 1000);
+    assert.strictEqual(alerts.list().filter((a) => a.kind === 'liq_burst').length, 1);
+    // stale feed -> alert, recovery -> info
+    let age = 120000;
+    const prices = { status: () => ({ BTCUSDT: { price: 1, age_ms: age, fresh: false } }) };
+    await alerts.tick({ prices, store: { ping: async () => true } }, T0 + 20000);
+    assert.ok(alerts.list().some((a) => a.kind === 'stale_feed' && a.level === 'critical'));
+    age = 500;
+    await alerts.tick({ prices, store: { ping: async () => true } }, T0 + 30000);
+    assert.ok(alerts.list().some((a) => a.kind === 'feed_recovered'));
+    // db down
+    await alerts.tick({ prices, store: { ping: async () => { throw new Error('x'); } } }, T0 + 200000);
+    assert.ok(alerts.list().some((a) => a.kind === 'db_down'));
+    assert.ok(sent.length >= 5, 'every alert is also sent to Telegram');
+    let r = await call(router, 'GET', '/admin/alerts', { id: 999 });
+    assert.strictEqual(r.status, 200); assert.ok(r.body.alerts.length >= 5);
+    assert.strictEqual((await call(router, 'GET', '/admin/alerts', { id: 1 })).status, 403);
+    alerts.reset();
+  });
+
   console.log(`\n${passed} passed`);
 })();
