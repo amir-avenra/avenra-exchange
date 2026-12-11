@@ -62,7 +62,7 @@ function securityHeaders(req, res, next) {
     "default-src 'self'",
     "script-src 'self' https://telegram.org",
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
+    "img-src 'self' data: https://t.me", // t.me: Telegram profile photos (initData photo_url points at t.me userpics)
     "font-src 'self'",
     "connect-src 'self' wss://stream.binance.com:9443 wss://data-stream.binance.vision",
     "frame-ancestors https://web.telegram.org https://*.telegram.org https://telegram.org",

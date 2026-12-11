@@ -15,15 +15,20 @@
   // Apps). The photo is only displayed; it is never sent anywhere.
   // No photo (or a failed load) falls back to the initial letter.
   // photo_url is unreliable, though — it often comes back empty even for
-  // public photos — so when it is absent the server is asked instead
-  // (GET /api/avatar: the bot fetches the profile photo with its token
-  // and serves the bytes; see src/bot.js getUserAvatar). Fetched once
-  // per session and cached in memory; a miss keeps the initial.
-  let avatarServerTried = false;
+  // public photos — so when it is absent (or the image fails to load)
+  // the server is asked instead (GET /api/avatar: the bot fetches the
+  // profile photo with its token and serves the bytes; see src/bot.js
+  // getUserAvatar). Fetched at most once a minute and cached in memory;
+  // a miss keeps the initial. Note the CSP must allow https://t.me
+  // (server.js img-src): photo_url points at t.me userpics, and without
+  // it the image is blocked and onerror fires even for a good URL.
   let avatarServer = null;
+  let avatarServerAt = 0;
   function fetchServerAvatar() {
-    if (avatarServerTried) return Promise.resolve(avatarServer);
-    avatarServerTried = true;
+    const now = Date.now();
+    if (avatarServer) return Promise.resolve(avatarServer);
+    if (now - avatarServerAt < 60000) return Promise.resolve(null); // tried recently, don't hammer
+    avatarServerAt = now;
     return api('/api/avatar').then((data) => {
       avatarServer = (data && data.data_url) || null;
       return avatarServer;
@@ -35,13 +40,24 @@
       return (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) || null;
     } catch { return null; }
   }
-  function setAvatar(node, photo, letter) {
+  // allowServerFallback: when the photo is a Telegram photo_url and the
+  // image fails to load (blocked URL, dead link), try the server copy
+  // once before giving up to the initial. Never set for a server photo
+  // itself — a failed data URL has nothing left to fall back to.
+  function setAvatar(node, photo, letter, allowServerFallback) {
     if (!node) return;
     if (photo) {
       node.textContent = '';
       const img = document.createElement('img');
       img.src = photo; img.alt = ''; img.referrerPolicy = 'no-referrer';
-      img.onerror = () => { node.textContent = letter; };
+      img.onerror = () => {
+        if (allowServerFallback) {
+          fetchServerAvatar().then((srv) => {
+            if (srv && srv !== photo) setAvatar(node, srv, letter, false);
+            else node.textContent = letter;
+          });
+        } else node.textContent = letter;
+      };
       node.appendChild(img);
     } else node.textContent = letter;
   }
@@ -51,13 +67,15 @@
     const first = tu.first_name || u.first_name;
     const letter = ((first || tu.username || u.username || 'T') + '').slice(0, 1).toUpperCase();
     const photo = tu.photo_url || avatarServer;
-    setAvatar(el('profile-avatar'), photo, letter);
-    setAvatar(el('profile-avatar-big'), photo, letter);
+    // A photo_url (t.me) may fail to load; the server copy is the
+    // fallback. A server photo (data URL) has no further fallback.
+    setAvatar(el('profile-avatar'), photo, letter, !avatarServer && !!tu.photo_url);
+    setAvatar(el('profile-avatar-big'), photo, letter, !avatarServer && !!tu.photo_url);
     if (!photo) {
       fetchServerAvatar().then((srv) => {
         if (!srv) return;
-        setAvatar(el('profile-avatar'), srv, letter);
-        setAvatar(el('profile-avatar-big'), srv, letter);
+        setAvatar(el('profile-avatar'), srv, letter, false);
+        setAvatar(el('profile-avatar-big'), srv, letter, false);
       });
     }
   }
@@ -278,11 +296,11 @@
     if (dep) dep.addEventListener('click', depositSheet);
     const wd = el('home-withdraw');
     if (wd) wd.addEventListener('click', withdrawSheet);
-    const avatar = el('profile-avatar');
-    if (avatar) avatar.addEventListener('click', () => window.App.go('profile'));
-    // Gear button in the header + the hint line under it: both open
-    // Profile scrolled to the Appearance picker, so users find the
-    // settings that live there (theme, confirmations).
+    // The avatar IS the settings entry: tapping it (header or the big
+    // one on the Profile page) opens Profile scrolled to the Appearance
+    // picker, so users find the settings that live there. A small gear
+    // badge on the avatar's corner (see style.css) hints that it is
+    // tappable — no extra header button or hint line.
     const openAppearance = () => {
       window.App.go('profile');
       setTimeout(() => {
@@ -294,10 +312,10 @@
         pick.classList.add('appearance-flash');
       }, 60);
     };
-    const gear = el('settings-btn');
-    if (gear) gear.addEventListener('click', openAppearance);
-    const hint = el('settings-hint');
-    if (hint) hint.addEventListener('click', openAppearance);
+    const avatar = el('profile-avatar');
+    if (avatar) avatar.addEventListener('click', openAppearance);
+    const avatarBig = el('profile-avatar-big');
+    if (avatarBig) avatarBig.addEventListener('click', openAppearance);
     const tgid = el('profile-tgid');
     if (tgid) {
       tgid.addEventListener('click', () => {

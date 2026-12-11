@@ -51,8 +51,14 @@ function createRouter(store, prices) {
   }
 
   // Money-moving calls: 30 per 10 s per user. Reads: 240 per minute per user.
+  // Share prepares have their OWN bucket (30 per minute per user): a share
+  // uploads a photo to Telegram, so it must not eat the trade budget — and
+  // a flurry of trade calls must never block sharing. A human tapping
+  // Share repeatedly cannot reach 30 in a minute (the client also ignores
+  // taps while a share is in flight).
   const tradeLimit = createLimiter({ windowMs: 10000, max: 30 });
   const readLimit = createLimiter({ windowMs: 60000, max: 240 });
+  const shareLimit = createLimiter({ windowMs: 60000, max: 30 });
   const marketLimit = createLimiter({ windowMs: 60000, max: 240 });
   const adminLimit = createLimiter({ windowMs: 60000, max: 60 });
   function limited(limiter, key, res) {
@@ -97,14 +103,14 @@ function createRouter(store, prices) {
     return Number(D(part).div(w).mul(100).toString());
   }
 
-  // kind: 'trade' (money-moving, strict limit) or 'read'.
+  // kind: 'trade' (money-moving, strict limit), 'share' (own bucket) or 'read'.
   function requireIdentity(req, res, kind = 'read') {
     const id = resolveIdentity(req);
     if (id.error) {
       res.status(id.error.status).json({ error: id.error.message });
       return null;
     }
-    if (limited(kind === 'trade' ? tradeLimit : readLimit, id.uid, res)) return null;
+    if (limited(kind === 'trade' ? tradeLimit : kind === 'share' ? shareLimit : readLimit, id.uid, res)) return null;
     return id;
   }
 
@@ -1021,7 +1027,7 @@ function createRouter(store, prices) {
   }
 
   router.post('/share/prepare', (req, res) => {
-    const idn = requireIdentity(req, res, 'trade');
+    const idn = requireIdentity(req, res, 'share');
     if (!idn) return;
     return (async () => {
       const ctype = shareHeader(req, 'content-type');
@@ -1050,8 +1056,11 @@ function createRouter(store, prices) {
         if (e && /not configured/i.test(e.message || '')) {
           return res.status(503).json({ error: 'Telegram sharing is not configured on this server' });
         }
-        console.error('share prepare failed:', e && e.message);
-        res.status(502).json({ error: 'Telegram sharing failed, try the download instead' });
+        // Log the user + the real Telegram error so the VPS logs show
+        // WHY a share failed (e.g. inline mode off, bad file_id) instead
+        // of just a bare 502 on the phone.
+        console.error('[share] prepare failed for', idn.uid, ':', e && e.message);
+        res.status(502).json({ error: 'Telegram sharing failed, please try again' });
       }
     })().catch((e) => {
       console.error('share prepare error:', e);
@@ -1075,7 +1084,7 @@ function createRouter(store, prices) {
       if (e && /not configured/i.test(e.message || '')) {
         return res.status(503).json({ error: 'Telegram avatar lookup is not configured on this server' });
       }
-      console.error('avatar lookup failed:', e && e.message);
+      console.error('[avatar] lookup failed for', idn.tgId, ':', e && e.message);
       res.status(502).json({ error: 'could not load profile photo' });
     }
   }));

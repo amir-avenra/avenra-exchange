@@ -729,6 +729,24 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     } finally { tg.restore(); }
   });
 
+  await t('share prepare: own rate-limit bucket — 35 rapid prepares, trade budget untouched', async () => {
+    const { router } = await setup();
+    const tg = stubTelegram();
+    try {
+      const statuses = [];
+      for (let i = 0; i < 35; i++) {
+        const { body, headers } = shareBody();
+        statuses.push((await call(router, 'POST', '/share/prepare', { id: 1, body, headers })).status);
+      }
+      assert.strictEqual(statuses.filter((s) => s === 200).length, 30, 'first 30 prepares pass');
+      assert.strictEqual(statuses.filter((s) => s === 429).length, 5, 'rest are rate-limited');
+      // The trade bucket is untouched by shares: a market buy still works
+      // (with the old shared trade limiter this would 429).
+      const r = await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'market', qty: '0.005' } });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    } finally { tg.restore(); }
+  });
+
   // Caption builder (client code, loaded in Node with stubbed globals).
   await t('share caption: full details, Tehran time, amount follows the toggle', async () => {
     global.window = {};

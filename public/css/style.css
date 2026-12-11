@@ -46,6 +46,16 @@ input, select { font-family: inherit; }
   display: flex; align-items: center; justify-content: center;
   text-decoration: none;
 }
+/* The avatar is the settings entry (see home.js openAppearance): a
+   small gear badge on its corner hints that it is tappable. */
+.avatar-btn, .avatar-big { position: relative; }
+.avatar-btn::after, .avatar-big::after {
+  content: ''; position: absolute; right: 0; bottom: 0;
+  width: 14px; height: 14px; border-radius: 50%;
+  background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3Cpath d='M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z'/%3E%3C/svg%3E") center/10px 10px no-repeat;
+  border: 1.5px solid var(--panel);
+  pointer-events: none;
+}
 .brand { font-weight: 800; font-size: 17px; letter-spacing: .12em; color: var(--text); flex: 1; text-align: center; }
 
 /* ---- coin icons ---- */
@@ -120,29 +130,7 @@ input, select { font-family: inherit; }
 html[data-theme="light"] .theme-toggle .ic-sun { display: none; }
 html[data-theme="light"] .theme-toggle .ic-moon { display: block; }
 
-/* Header settings button: same round button as the theme toggle, next to
-   it. Opens Profile scrolled to Appearance (see home.js
-   openProfileAppearance), so users find the settings that live there. */
-.settings-btn {
-  width: 34px; height: 34px; flex: 0 0 auto; border-radius: 50%;
-  border: 1px solid var(--border); background: var(--panel-2);
-  color: var(--text); cursor: pointer;
-  display: flex; align-items: center; justify-content: center;
-}
-.settings-btn svg { width: 18px; height: 18px; }
-
-/* One-line hint under the header: points users at Profile settings.
-   Same centred 640px column as the header and the tape. */
-.settings-hint {
-  display: block; width: 100%; max-width: 640px; margin: 0 auto;
-  border: none; background: none;
-  color: var(--muted); font-size: 12px; text-align: center;
-  padding: 6px 12px 2px; cursor: pointer;
-}
-.settings-hint span { color: var(--accent); font-weight: 700; }
-
-/* Brief highlight on the Appearance picker when the gear button or the
-   hint jumps to it, so the eye lands on the right control. */
+/* Brief highlight on the Appearance picker when the avatar jumps to it, so the eye lands on the right control. */
 .appearance-flash { animation: appearance-flash 1.6s ease-out; }
 @keyframes appearance-flash {
   0%, 60% { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 8px; }

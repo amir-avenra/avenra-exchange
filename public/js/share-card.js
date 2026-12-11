@@ -6,29 +6,24 @@
 // return on margin (%) — NOT the user's id or balance. The USDT amount is
 // shown only if the user switches "Show amount" on.
 //
-// How sharing works (in order):
-//   1. Telegram's native chat picker (Bot API 8.0 WebApp.shareMessage):
-//      when inside Telegram on a client >= 8.0 with shareMessage, the
-//      card PNG is POSTed to /api/share/prepare (multipart, memory only
-//      — the server uploads it to Telegram once via sendPhoto, reads the
-//      file_id, immediately deletes that message, and returns a prepared
-//      message id). tg.shareMessage(preparedId) then opens Telegram's own
-//      picker (private chats + groups). The photo carries a caption with
-//      the full position details (see buildCaption). Inside Telegram on
-//      Android this is the only path that opens a real share sheet — the
-//      Web Share API does not exist in Android System WebView. Any failure
-//      here falls through to the older paths below.
-//   2. The system share sheet via navigator.share({files}), called
-//      DIRECTLY whenever the function exists — never gated on
-//      navigator.canShare({files}), which wrongly returns false in
-//      several environments where share() works (e.g. cross-origin
-//      iframes, where the web-share permission policy makes canShare
-//      lie). The call stays inside the tap gesture: the only await
-//      before it is toBlob(), which is fast.
-//   3. No share API here: the picture opens full-screen instead: a
-//      long-press brings up the native image menu (save / share).
-// Every tap on Share produces visible feedback — a share sheet, the
-// full-screen picture, or a toast. It never silently does nothing.
+// How sharing works — Telegram's native chat picker ONLY (Bot API 8.0
+// WebApp.shareMessage). When inside Telegram on a client >= 8.0 with
+// shareMessage, the card PNG is POSTed to /api/share/prepare (multipart,
+// memory only — the server uploads it to Telegram once via sendPhoto,
+// reads the file_id, immediately deletes that message, and returns a
+// prepared message id). tg.shareMessage(preparedId) then opens Telegram's
+// own picker (private chats + groups). The photo carries a caption with
+// the full position details (see buildCaption). Inside Telegram on
+// Android this is the only path that opens a real share sheet — the Web
+// Share API does not exist in Android System WebView, and the old
+// full-screen viewer / long-press fallback is gone on purpose: the user
+// asked for the Telegram picker only. Any failure shows a toast error
+// and does nothing else — it never opens the viewer.
+//   - The user closing the picker without sending (USER_DECLINED) is not
+//     an error: nothing is shown.
+//   - One share at a time: extra taps while a share is in flight are
+//     ignored, and the Share button is disabled until it finishes, so a
+//     double-tap can never fire a second prepare.
 (function () {
   const W = 1080;
   const GREEN = '#19e39a';
@@ -220,38 +215,28 @@
       <p class="share-hint" id="share-hint">Your ID and balance are never on the card.</p>
       <div class="btns"><button data-x="close">Close</button><button data-x="share" class="ok">Share</button></div></div>`;
     const img = back.querySelector('.share-preview');
-    const hint = back.querySelector('#share-hint');
     const render = () => { draw(canvas, d, { showAmount }); img.src = canvas.toDataURL('image/png'); };
     const done = () => { back.remove(); document.removeEventListener('keydown', onKey); };
     const onKey = (e) => { if (e.key === 'Escape') done(); };
 
     const toBlob = () => new Promise((res) => canvas.toBlob(res, 'image/png'));
-    // Full-screen picture viewer: the path that visibly works inside
-    // Telegram's WebView. The native image menu on a long-press lets the
-    // user save or share the picture; a tap anywhere closes the viewer.
-    function openViewer() {
-      const view = document.createElement('div');
-      view.className = 'img-viewer';
-      view.innerHTML = `<img alt="Result card"><p>Long-press the picture to save or share it · tap to close</p>`;
-      view.querySelector('img').src = img.src;
-      view.addEventListener('click', () => view.remove());
-      document.body.appendChild(view);
-    }
-    async function share() {
-      const blob = await toBlob();
-      if (!blob) return toast('Could not create the picture', 'err');
-      const name = `avenra-${d.symbol.toLowerCase()}-${Date.now()}.png`;
-      const file = new File([blob], name, { type: 'image/png' });
-      const tg = window.Telegram && window.Telegram.WebApp;
-      // 1. Telegram's native chat picker. The server prepares the message
-      // (upload once to Telegram, delete the storage message at once) and
-      // hands back a prepared id; shareMessage opens the picker. Await
-      // the outcome via the callback and/or the shareMessageSent /
-      // shareMessageFailed events. 'sent' -> toast and stop. 'failed' ->
-      // fall through to the older paths. 'unknown' (picker open, no event
-      // within 3s) -> stop: the picker itself is the feedback, and a
-      // fallback popping up under it would be wrong.
-      if (tg && typeof tg.isVersionAtLeast === 'function' && tg.isVersionAtLeast('8.0') && typeof tg.shareMessage === 'function') {
+    let sharing = false; // one share at a time — extra taps are ignored
+    async function share(btn) {
+      if (sharing) return;
+      sharing = true;
+      if (btn) btn.disabled = true;
+      try {
+        const tg = window.Telegram && window.Telegram.WebApp;
+        if (!tg || typeof tg.isVersionAtLeast !== 'function' || !tg.isVersionAtLeast('8.0') || typeof tg.shareMessage !== 'function') {
+          toast('Sharing needs Telegram — open this app inside Telegram to share', 'err');
+          return;
+        }
+        const blob = await toBlob();
+        if (!blob) { toast('Could not create the picture', 'err'); return; }
+        const name = `avenra-${d.symbol.toLowerCase()}-${Date.now()}.png`;
+        // Prepare the message on the server (upload once to Telegram,
+        // delete the storage message at once), then open the picker.
+        let preparedId;
         try {
           const fd = new FormData();
           fd.append('photo', blob, name);
@@ -261,63 +246,57 @@
             headers: { 'X-Telegram-Init-Data': tgInitData() },
             body: fd,
           });
-          if (!res.ok) throw new Error('prepare failed: ' + res.status);
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            if (res.status === 429) { toast('Too many shares — wait a moment and try again', 'err'); return; }
+            toast(data && data.error ? String(data.error) : 'Sharing failed — please try again', 'err');
+            return;
+          }
           const data = await res.json();
-          if (!data || !data.prepared_id) throw new Error('no prepared id');
-          const outcome = await new Promise((resolve) => {
-            let done = false;
-            const finish = (v) => { if (!done) { done = true; resolve(v); } };
-            let onSent = null, onFailed = null;
-            if (typeof tg.onEvent === 'function' && typeof tg.offEvent === 'function') {
-              onSent = () => { tg.offEvent('shareMessageSent', onSent); tg.offEvent('shareMessageFailed', onFailed); finish('sent'); };
-              onFailed = () => { tg.offEvent('shareMessageSent', onSent); tg.offEvent('shareMessageFailed', onFailed); finish('failed'); };
-              tg.onEvent('shareMessageSent', onSent);
-              tg.onEvent('shareMessageFailed', onFailed);
-            }
-            try {
-              const r = tg.shareMessage(data.prepared_id, (ok) => finish(ok ? 'sent' : 'failed'));
-              if (r === false) finish('failed');
-            } catch (e) { finish('failed'); }
-            setTimeout(() => finish('unknown'), 3000);
-          });
-          if (outcome === 'sent') { toast('Shared'); return; }
-          if (outcome === 'unknown') return;
-          // 'failed' falls through to the older paths below.
+          if (!data || !data.prepared_id) { toast('Sharing failed — please try again', 'err'); return; }
+          preparedId = data.prepared_id;
         } catch (e) {
-          // Prepare/share failed — fall through to the older paths.
-        }
-      }
-      // 2. The system share sheet, attempted directly: do NOT gate on
-      // navigator.canShare({files}) — it wrongly returns false in
-      // environments where share() works. AbortError means the user
-      // dismissed the sheet: silent, no fallback. Any other error
-      // falls through to the viewer below.
-      if (typeof navigator.share === 'function') {
-        try {
-          await navigator.share({ files: [file], text: `${d.symbol.replace('USDT', '/USDT')} ${d.side} ${d.leverage}x on AVENRA` });
+          toast('Sharing failed — please try again', 'err');
           return;
-        } catch (err) {
-          if (err && err.name === 'AbortError') return;
         }
+        // Open Telegram's native picker and await the outcome. The
+        // shareMessageFailed event carries the reason: USER_DECLINED
+        // means the user closed the picker without sending — that is
+        // not an error, so nothing is shown. Any other failure gets a
+        // toast. 'unknown' (no event within 3s) means the picker is
+        // open and the user is still choosing — also nothing is shown.
+        const outcome = await new Promise((resolve) => {
+          let done = false;
+          const finish = (v) => {
+            if (done) return;
+            done = true;
+            if (typeof tg.offEvent === 'function') {
+              tg.offEvent('shareMessageSent', onSent);
+              tg.offEvent('shareMessageFailed', onFailed);
+            }
+            resolve(v);
+          };
+          let onSent = null, onFailed = null;
+          if (typeof tg.onEvent === 'function' && typeof tg.offEvent === 'function') {
+            onSent = () => finish({ status: 'sent' });
+            onFailed = (ev) => finish({ status: 'failed', error: ev && ev.error });
+            tg.onEvent('shareMessageSent', onSent);
+            tg.onEvent('shareMessageFailed', onFailed);
+          }
+          try {
+            const r = tg.shareMessage(preparedId, (ok) => finish(ok ? { status: 'sent' } : { status: 'failed', error: null }));
+            if (r === false) finish({ status: 'failed', error: null });
+          } catch (e) { finish({ status: 'failed', error: null }); }
+          setTimeout(() => finish({ status: 'unknown' }), 3000);
+        });
+        if (outcome.status === 'sent') { toast('Shared'); return; }
+        if (outcome.error === 'USER_DECLINED') return;
+        if (outcome.status === 'unknown') return;
+        toast('Sharing failed — please try again', 'err');
+      } finally {
+        sharing = false;
+        if (btn) btn.disabled = false;
       }
-      // 3. No share API here (Telegram's Android WebView has none — the
-      // Web Share API is not implemented in Android System WebView).
-      // Open the picture full-screen: a long-press on it brings up the
-      // native menu to save or share it.
-      if (tg) {
-        openViewer();
-        toast("Sharing isn't available inside Telegram — long-press the picture to save or share it");
-        return;
-      }
-      // 4. Outside Telegram a plain download works.
-      try {
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob); a.download = name;
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-      } catch { /* ignore */ }
-      hint.textContent = 'If nothing downloaded, press and hold the picture above and choose Save image.';
-      hint.classList.add('show');
     }
 
     back.addEventListener('click', (e) => {
@@ -325,12 +304,9 @@
       const b = e.target.closest('button[data-x]');
       if (!b) return;
       if (b.dataset.x === 'close') return done();
-      if (b.dataset.x === 'share') share();
+      if (b.dataset.x === 'share') share(b);
     });
     back.querySelector('#share-amt').addEventListener('change', (e) => { showAmount = e.target.checked; render(); });
-    // Tapping the preview opens it full-screen (long-press there to save/share).
-    img.style.cursor = 'zoom-in';
-    img.addEventListener('click', openViewer);
     document.addEventListener('keydown', onKey);
     document.body.appendChild(back);
     // draw after fonts are ready so the card uses Inter, not a fallback
