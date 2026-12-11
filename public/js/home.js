@@ -14,6 +14,21 @@
   // settings allow it (Bot API 8.0 made photo_url available to Mini
   // Apps). The photo is only displayed; it is never sent anywhere.
   // No photo (or a failed load) falls back to the initial letter.
+  // photo_url is unreliable, though — it often comes back empty even for
+  // public photos — so when it is absent the server is asked instead
+  // (GET /api/avatar: the bot fetches the profile photo with its token
+  // and serves the bytes; see src/bot.js getUserAvatar). Fetched once
+  // per session and cached in memory; a miss keeps the initial.
+  let avatarServerTried = false;
+  let avatarServer = null;
+  function fetchServerAvatar() {
+    if (avatarServerTried) return Promise.resolve(avatarServer);
+    avatarServerTried = true;
+    return api('/api/avatar').then((data) => {
+      avatarServer = (data && data.data_url) || null;
+      return avatarServer;
+    }).catch(() => null);
+  }
   function tgUser() {
     try {
       const tg = window.Telegram && window.Telegram.WebApp;
@@ -35,9 +50,16 @@
     const tu = tgUser() || {};
     const first = tu.first_name || u.first_name;
     const letter = ((first || tu.username || u.username || 'T') + '').slice(0, 1).toUpperCase();
-    const photo = tu.photo_url || null;
+    const photo = tu.photo_url || avatarServer;
     setAvatar(el('profile-avatar'), photo, letter);
     setAvatar(el('profile-avatar-big'), photo, letter);
+    if (!photo) {
+      fetchServerAvatar().then((srv) => {
+        if (!srv) return;
+        setAvatar(el('profile-avatar'), srv, letter);
+        setAvatar(el('profile-avatar-big'), srv, letter);
+      });
+    }
   }
 
   // Time-of-day greeting + the user's name (never hard-coded).
@@ -258,6 +280,24 @@
     if (wd) wd.addEventListener('click', withdrawSheet);
     const avatar = el('profile-avatar');
     if (avatar) avatar.addEventListener('click', () => window.App.go('profile'));
+    // Gear button in the header + the hint line under it: both open
+    // Profile scrolled to the Appearance picker, so users find the
+    // settings that live there (theme, confirmations).
+    const openAppearance = () => {
+      window.App.go('profile');
+      setTimeout(() => {
+        const pick = document.getElementById('theme-pick');
+        if (!pick) return;
+        pick.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        pick.classList.remove('appearance-flash');
+        void pick.offsetWidth;
+        pick.classList.add('appearance-flash');
+      }, 60);
+    };
+    const gear = el('settings-btn');
+    if (gear) gear.addEventListener('click', openAppearance);
+    const hint = el('settings-hint');
+    if (hint) hint.addEventListener('click', openAppearance);
     const tgid = el('profile-tgid');
     if (tgid) {
       tgid.addEventListener('click', () => {

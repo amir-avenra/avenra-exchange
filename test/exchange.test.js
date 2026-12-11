@@ -645,5 +645,168 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     alerts.reset();
   });
 
+  // ---- Telegram native share: POST /api/share/prepare ----
+  const SHARE_PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 0)]);
+  function shareBody({ png = SHARE_PNG, caption = 'BTC/USDT LONG 10x', boundary = '----testboundary' } = {}) {
+    const parts = [];
+    const push = (s) => parts.push(Buffer.from(s, 'latin1'));
+    if (png !== null) {
+      push(`--${boundary}\r\nContent-Disposition: form-data; name="photo"; filename="card.png"\r\nContent-Type: image/png\r\n\r\n`);
+      parts.push(png);
+      push('\r\n');
+    }
+    if (caption !== null) {
+      push(`--${boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n`);
+      push(caption);
+      push('\r\n');
+    }
+    push(`--${boundary}--\r\n`);
+    return { body: Buffer.concat(parts), headers: { 'content-type': `multipart/form-data; boundary=${boundary}` } };
+  }
+  function stubTelegram({ saveOk = true } = {}) {
+    const calls = [];
+    const orig = global.fetch;
+    global.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      if (String(url).includes('/sendPhoto')) {
+        return { ok: true, json: async () => ({ ok: true, result: { message_id: 42, photo: [{ file_id: 'small' }, { file_id: 'big123' }] } }) };
+      }
+      if (String(url).includes('/savePreparedInlineMessage')) {
+        if (!saveOk) return { ok: true, json: async () => ({ ok: false, description: 'bad request' }) };
+        return { ok: true, json: async () => ({ ok: true, result: { id: 'prep-1' } }) };
+      }
+      if (String(url).includes('/deleteMessage')) {
+        return { ok: true, json: async () => ({ ok: true, result: true }) };
+      }
+      throw new Error('unexpected fetch: ' + url);
+    };
+    return { calls, restore: () => { global.fetch = orig; } };
+  }
+
+  await t('share prepare: 401 without auth, 400s for bad input', async () => {
+    const { router } = await setup();
+    const { body, headers } = shareBody();
+    assert.strictEqual((await call(router, 'POST', '/share/prepare', { body, headers })).status, 401);
+    assert.strictEqual((await call(router, 'POST', '/share/prepare', { id: 11, body: shareBody({ png: null }).body, headers })).status, 400);
+    assert.strictEqual((await call(router, 'POST', '/share/prepare', { id: 12, body: shareBody({ png: Buffer.from('not a png') }).body, headers })).status, 400);
+    assert.strictEqual((await call(router, 'POST', '/share/prepare', { id: 13, body: shareBody({ caption: null }).body, headers })).status, 400);
+    assert.strictEqual((await call(router, 'POST', '/share/prepare', { id: 14, body: shareBody({ caption: 'x'.repeat(1025) }).body, headers })).status, 400);
+  });
+
+  await t('share prepare: success calls sendPhoto -> savePreparedInlineMessage -> deleteMessage, returns prepared id', async () => {
+    const { router } = await setup();
+    const tg = stubTelegram();
+    try {
+      const { body, headers } = shareBody({ caption: 'BTC/USDT LONG 10x\nROE: +12.34%\nAVENRA' });
+      const r = await call(router, 'POST', '/share/prepare', { id: 1, body, headers });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      assert.strictEqual(r.body.prepared_id, 'prep-1');
+      const methods = tg.calls.map((c) => String(c.url).split('/').pop());
+      assert.deepStrictEqual(methods, ['sendPhoto', 'savePreparedInlineMessage', 'deleteMessage']);
+      const up = tg.calls[0].opts.body;
+      assert.strictEqual(up.get('chat_id'), '999', 'falls back to first TELEGRAM_ADMIN_IDS');
+      assert.strictEqual(up.get('disable_notification'), 'true');
+      assert.ok(up.get('photo') instanceof Blob);
+      const save = JSON.parse(tg.calls[1].opts.body);
+      assert.strictEqual(save.user_id, 1, 'user_id comes from verified initData');
+      assert.strictEqual(save.result.type, 'photo');
+      assert.strictEqual(save.result.photo_file_id, 'big123', 'largest photo size');
+      assert.ok(save.result.caption.includes('BTC/USDT LONG 10x'));
+      assert.ok(save.allow_user_chats && save.allow_bot_chats && save.allow_group_chats && save.allow_channel_chats);
+      const del = JSON.parse(tg.calls[2].opts.body);
+      assert.strictEqual(del.message_id, 42, 'the storage message is deleted at once');
+    } finally { tg.restore(); }
+  });
+
+  await t('share prepare: deleteMessage still runs when savePreparedInlineMessage fails', async () => {
+    const { router } = await setup();
+    const tg = stubTelegram({ saveOk: false });
+    try {
+      const { body, headers } = shareBody();
+      const r = await call(router, 'POST', '/share/prepare', { id: 21, body, headers });
+      assert.strictEqual(r.status, 502, JSON.stringify(r.body));
+      assert.ok(tg.calls.some((c) => String(c.url).includes('/deleteMessage')), 'storage message deleted even on failure');
+    } finally { tg.restore(); }
+  });
+
+  // Caption builder (client code, loaded in Node with stubbed globals).
+  await t('share caption: full details, Tehran time, amount follows the toggle', async () => {
+    global.window = {};
+    global.fmtPrice = (s, v) => String(v);
+    global.fmtQty = (s, q) => String(q);
+    require('../public/js/share-card.js');
+    const { buildCaption, describe } = window.ShareCard;
+    const d = describe({ symbol: 'BTCUSDT', side: 'long', leverage: 10, entry_price: '98500', close_price: '100234', qty: '0.01', margin: '100', realized_pnl: '123.45', status: 'closed', created_at: '2026-12-11T10:00:00.000Z', closed_at: '2026-12-11T12:14:00.000Z' });
+    const withAmt = buildCaption(d, true);
+    assert.strictEqual(withAmt, [
+      'BTC/USDT LONG 10x',
+      'Entry: 98500',
+      'Exit price: 100234',
+      'Size: 0.01 BTC',
+      'ROE: +123.45%',
+      'PnL: +123.45 USDT',
+      'Closed: 11 Dec 2026, 15:44 (Asia/Tehran)',
+      'Held: 2h 14m',
+      'AVENRA',
+    ].join('\n'));
+    const hidden = buildCaption(d, false);
+    assert.ok(!hidden.includes('PnL:'), 'USDT amount never leaks when the toggle is off');
+    assert.ok(hidden.includes('ROE: +123.45%'));
+    assert.ok(withAmt.length <= 1024 && hidden.length <= 1024);
+    const open = describe({ symbol: 'ETHUSDT', side: 'short', leverage: 5, entry_price: '4000', mark_price: '3900', margin: '100', unrealized_pnl: '25', roe: 25, status: 'open', created_at: '2026-12-11T10:00:00.000Z' });
+    const openCap = buildCaption(open, false);
+    assert.ok(openCap.includes('Opened: 11 Dec 2026, 13:30 (Asia/Tehran)'), openCap);
+    assert.ok(!openCap.includes('Closed:'), openCap);
+  });
+
+  // ---- Avatar fallback: GET /api/avatar ----
+  const AVATAR_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  function stubAvatar({ hasPhoto = true, fail = false } = {}) {
+    const calls = [];
+    const orig = global.fetch;
+    global.fetch = async (url, opts) => {
+      calls.push(String(url));
+      if (String(url).includes('/getUserProfilePhotos')) {
+        if (fail) return { ok: true, json: async () => ({ ok: false, description: 'bad request' }) };
+        return { ok: true, json: async () => ({ ok: true, result: hasPhoto ? { total_count: 1, photos: [[{ file_id: 'small', width: 100, height: 100 }, { file_id: 'big', width: 320, height: 320 }]] } : { total_count: 0, photos: [] } }) };
+      }
+      if (String(url).includes('/getFile')) {
+        const body = JSON.parse(opts.body);
+        assert.strictEqual(body.file_id, 'big', 'largest size is used');
+        return { ok: true, json: async () => ({ ok: true, result: { file_id: 'big', file_path: 'photos/file_1.jpg' } }) };
+      }
+      if (String(url).includes('/file/bot')) {
+        return { ok: true, status: 200, headers: { get: (h) => (h.toLowerCase() === 'content-type' ? 'image/jpeg' : null) }, arrayBuffer: async () => Uint8Array.from(AVATAR_JPEG).buffer };
+      }
+      throw new Error('unexpected fetch: ' + url);
+    };
+    return { calls, restore: () => { global.fetch = orig; } };
+  }
+
+  await t('avatar: 401 without auth, 404 with no photo, 502 when Telegram fails', async () => {
+    const { router } = await setup();
+    assert.strictEqual((await call(router, 'GET', '/avatar', {})).status, 401);
+    let av = stubAvatar({ hasPhoto: false });
+    try {
+      assert.strictEqual((await call(router, 'GET', '/avatar', { id: 31 })).status, 404);
+    } finally { av.restore(); }
+    av = stubAvatar({ fail: true });
+    try {
+      assert.strictEqual((await call(router, 'GET', '/avatar', { id: 32 })).status, 502);
+    } finally { av.restore(); }
+  });
+
+  await t('avatar: returns the photo as a data URL, token never exposed', async () => {
+    const { router } = await setup();
+    const av = stubAvatar();
+    try {
+      const r = await call(router, 'GET', '/avatar', { id: 33 });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      assert.strictEqual(r.body.data_url, 'data:image/jpeg;base64,' + AVATAR_JPEG.toString('base64'));
+      assert.ok(!JSON.stringify(r.body).includes('test-token'), 'bot token never leaves the server');
+      assert.ok(av.calls.some((u) => u.includes('/file/bot')), 'bytes downloaded server-side');
+    } finally { av.restore(); }
+  });
+
   console.log(`\n${passed} passed`);
 })();

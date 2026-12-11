@@ -20,8 +20,9 @@ function fakePrices(initial = {}) {
   };
 }
 
-async function call(router, method, path, { id, body = {}, query = {}, ip = '1.1.1.1' } = {}) {
-  const headers = id ? { 'x-telegram-init-data': initData(id) } : {};
+async function call(router, method, path, { id, body = {}, query = {}, ip = '1.1.1.1', headers: extraHeaders = {} } = {}) {
+  const lower = Object.fromEntries(Object.entries(extraHeaders).map(([k, v]) => [String(k).toLowerCase(), v]));
+  const headers = { ...(id ? { 'x-telegram-init-data': initData(id) } : {}), ...lower };
   const req = { method, path, body, query, ip, get: (h) => headers[h.toLowerCase()] };
   const out = { status: 200, headers: {}, body: undefined };
   const res = {

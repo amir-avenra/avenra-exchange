@@ -11,6 +11,7 @@
 // Env: TELEGRAM_BOT_TOKEN (required), TELEGRAM_MINI_APP_URL (the mini-app
 // address; defaults to the current tunnel URL — update it in .env whenever
 // the public address changes, e.g. a new tunnel or a stable domain).
+const crypto = require('crypto');
 const DEFAULT_MINI_APP_URL = 'https://obligations-devon-kills-patterns.trycloudflare.com/';
 
 // The welcome text + keyboard. Kept as a pure function so tests can check
@@ -239,4 +240,132 @@ async function notifyTrade(ev) {
   }
 }
 
-module.exports = { buildStartMessage, startBot, notifyTrade, notifyAdmins, formatTradeAlert, DEFAULT_MINI_APP_URL };
+module.exports = { buildStartMessage, startBot, notifyTrade, notifyAdmins, formatTradeAlert, DEFAULT_MINI_APP_URL, prepareSharePhoto, shareUploadChatId, getUserAvatar };
+
+// ---- Telegram-native share (WebApp.shareMessage) --------------------------
+// Upload-then-delete: the result-card PNG lives in memory only. It is sent
+// to Telegram once via sendPhoto so Telegram holds it under a file_id, and
+// the storage message is deleted immediately afterwards. Nothing is ever
+// written to disk, and the storage chat keeps no copy.
+//   1. sendPhoto (multipart) to the upload chat -> file_id of the photo
+//   2. deleteMessage on that message, in a finally (even if step 3 fails)
+//   3. savePreparedInlineMessage (user_id = the verified Telegram user,
+//      result = InlineQueryResultCachedPhoto { type, id, photo_file_id,
+//      caption }) -> the prepared message id the Mini App passes to
+//      Telegram.WebApp.shareMessage, which opens Telegram's native chat
+//      picker (private chats + groups + channels).
+// Verified against the current Bot API docs: savePreparedInlineMessage
+// REQUIRES user_id; the allow_*_chats flags are optional, and passing all
+// four as true lets the user pick any chat type. The result MUST be the
+// *Cached* photo variant (photo_file_id) — the plain InlineQueryResultPhoto
+// takes a photo_url (JPEG only) and has no file_id field.
+
+// Where the one-off upload goes: SHARE_UPLOAD_CHAT_ID when set, otherwise
+// the first id in TELEGRAM_ADMIN_IDS (the same place admin alerts read).
+// Returns a chat id string, or null when nothing is configured.
+function shareUploadChatId() {
+  const env = (process.env.SHARE_UPLOAD_CHAT_ID || '').trim();
+  if (env) return env;
+  const admins = adminChatIds();
+  return admins.length ? admins[0] : null;
+}
+
+// Multipart upload to the Bot API (sendPhoto). callApi is JSON-only, so this
+// posts FormData directly. Returns the sent Message object.
+async function uploadPhoto(token, chatId, pngBuffer, timeoutMs = 40000) {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('photo', new Blob([pngBuffer], { type: 'image/png' }), 'share-card.png');
+  form.append('disable_notification', 'true');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+      method: 'POST',
+      body: form,
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) throw new Error(`Telegram sendPhoto failed: ${data.description || res.status}`);
+    return data.result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Full flow. Returns the prepared message id. Throws on any Telegram
+// failure; the storage message is deleted even then (finally below).
+async function prepareSharePhoto({ pngBuffer, caption, userId }) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw new Error('Telegram sharing is not configured (TELEGRAM_BOT_TOKEN missing)');
+  const chatId = shareUploadChatId();
+  if (!chatId) throw new Error('Telegram sharing is not configured (no upload chat)');
+  if (!pngBuffer || !Buffer.isBuffer(pngBuffer) || !pngBuffer.length) {
+    throw new Error('PNG image required');
+  }
+  if (typeof caption !== 'string' || caption.length > 1024) {
+    throw new Error('caption must be a string of at most 1024 characters');
+  }
+  const msg = await uploadPhoto(token, chatId, pngBuffer);
+  try {
+    const sizes = (msg && msg.photo) || [];
+    const best = sizes[sizes.length - 1];
+    if (!best || !best.file_id) throw new Error('Telegram sendPhoto returned no photo');
+    const prepared = await callApi(token, 'savePreparedInlineMessage', {
+      user_id: Number(userId),
+      result: {
+        type: 'photo',
+        id: crypto.randomBytes(8).toString('hex'),
+        photo_file_id: best.file_id,
+        caption: caption || '',
+      },
+      allow_user_chats: true,
+      allow_bot_chats: true,
+      allow_group_chats: true,
+      allow_channel_chats: true,
+    });
+    if (!prepared || !prepared.id) throw new Error('Telegram savePreparedInlineMessage returned no id');
+    return prepared.id;
+  } finally {
+    // The photo now lives on Telegram's servers under its file_id; the
+    // storage chat must never keep the message.
+    try {
+      await callApi(token, 'deleteMessage', { chat_id: chatId, message_id: msg.message_id });
+    } catch { /* best-effort: the upload already succeeded */ }
+  }
+}
+
+// Avatar fallback: initDataUnsafe.user.photo_url is often empty even when
+// the user's Telegram photo is public, so the bot asks Telegram for the
+// user's current profile photo instead (getUserProfilePhotos, limit 1),
+// takes the largest size, resolves it with getFile, and downloads the
+// bytes itself. The file URL contains the bot token, so it is NEVER
+// returned to the client — only the bytes (the route turns them into a
+// data URL). Nothing is written to disk: the photo is fetched on demand
+// per request and dropped after. Returns { buffer, contentType } or null
+// when the user has no profile photo.
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+async function getUserAvatar(userId) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw new Error('Telegram avatar lookup is not configured (TELEGRAM_BOT_TOKEN missing)');
+  const photos = await callApi(token, 'getUserProfilePhotos', { user_id: Number(userId), limit: 1 });
+  const first = photos && photos.photos && photos.photos[0];
+  if (!first || !first.length) return null;
+  const best = first[first.length - 1];
+  if (!best || !best.file_id) return null;
+  const file = await callApi(token, 'getFile', { file_id: best.file_id });
+  if (!file || !file.file_path) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 40000);
+  try {
+    const res = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`, { signal: controller.signal });
+    if (!res.ok) throw new Error(`Telegram file download failed: ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (!buf.length || buf.length > AVATAR_MAX_BYTES) throw new Error('Telegram avatar has an unexpected size');
+    const ctype = (res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || '';
+    const contentType = /^image\//.test(ctype) ? ctype.split(';')[0].trim() : (/\.png$/i.test(file.file_path) ? 'image/png' : 'image/jpeg');
+    return { buffer: buf, contentType };
+  } finally {
+    clearTimeout(timer);
+  }
+}

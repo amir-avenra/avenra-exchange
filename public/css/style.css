@@ -119,6 +119,35 @@ input, select { font-family: inherit; }
 .theme-toggle .ic-moon { display: none; }
 html[data-theme="light"] .theme-toggle .ic-sun { display: none; }
 html[data-theme="light"] .theme-toggle .ic-moon { display: block; }
+
+/* Header settings button: same round button as the theme toggle, next to
+   it. Opens Profile scrolled to Appearance (see home.js
+   openProfileAppearance), so users find the settings that live there. */
+.settings-btn {
+  width: 34px; height: 34px; flex: 0 0 auto; border-radius: 50%;
+  border: 1px solid var(--border); background: var(--panel-2);
+  color: var(--text); cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+}
+.settings-btn svg { width: 18px; height: 18px; }
+
+/* One-line hint under the header: points users at Profile settings.
+   Same centred 640px column as the header and the tape. */
+.settings-hint {
+  display: block; width: 100%; max-width: 640px; margin: 0 auto;
+  border: none; background: none;
+  color: var(--muted); font-size: 12px; text-align: center;
+  padding: 6px 12px 2px; cursor: pointer;
+}
+.settings-hint span { color: var(--accent); font-weight: 700; }
+
+/* Brief highlight on the Appearance picker when the gear button or the
+   hint jumps to it, so the eye lands on the right control. */
+.appearance-flash { animation: appearance-flash 1.6s ease-out; }
+@keyframes appearance-flash {
+  0%, 60% { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 8px; }
+  100% { outline: 2px solid transparent; outline-offset: 4px; border-radius: 8px; }
+}
 .profile-name { font-size: 17px; font-weight: 700; display: block; margin-bottom: 2px; }
 .copyable { cursor: pointer; color: var(--text); }
 .profile-rows .kv { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }

@@ -7,28 +7,26 @@
 // shown only if the user switches "Show amount" on.
 //
 // How sharing works (in order):
-//   1. The system share sheet via navigator.share({files}), called
+//   1. Telegram's native chat picker (Bot API 8.0 WebApp.shareMessage):
+//      when inside Telegram on a client >= 8.0 with shareMessage, the
+//      card PNG is POSTed to /api/share/prepare (multipart, memory only
+//      — the server uploads it to Telegram once via sendPhoto, reads the
+//      file_id, immediately deletes that message, and returns a prepared
+//      message id). tg.shareMessage(preparedId) then opens Telegram's own
+//      picker (private chats + groups). The photo carries a caption with
+//      the full position details (see buildCaption). Inside Telegram on
+//      Android this is the only path that opens a real share sheet — the
+//      Web Share API does not exist in Android System WebView. Any failure
+//      here falls through to the older paths below.
+//   2. The system share sheet via navigator.share({files}), called
 //      DIRECTLY whenever the function exists — never gated on
 //      navigator.canShare({files}), which wrongly returns false in
 //      several environments where share() works (e.g. cross-origin
 //      iframes, where the web-share permission policy makes canShare
 //      lie). The call stays inside the tap gesture: the only await
 //      before it is toBlob(), which is fast.
-//   2. No share API here: Android System WebView does not implement
-//      the Web Share API at all (MDN compatibility: "WebView Android:
-//      No"), so inside Telegram's Android WebView navigator.share is
-//      undefined and the OS share sheet cannot be opened from the page
-//      — only Telegram could add it. The picture then opens
-//      full-screen instead: a long-press brings up the native image
-//      menu (save / share).
-//   3. Telegram has its own share (Bot API 8.0 WebApp.shareMessage),
-//      but it only shares a message the bot prepared server-side
-//      (savePreparedInlineMessage): a photo already on Telegram's
-//      servers or at a public URL. This card is drawn on a canvas in
-//      the browser and uploaded nowhere, so that path does not fit
-//      without a server round-trip that would break the privacy above
-//      — and it only shares into Telegram chats, never the OS sheet
-//      with WhatsApp and other apps. Not implemented.
+//   3. No share API here: the picture opens full-screen instead: a
+//      long-press brings up the native image menu (save / share).
 // Every tap on Share produces visible feedback — a share sheet, the
 // full-screen picture, or a toast. It never silently does nothing.
 (function () {
@@ -77,10 +75,58 @@
       roe: Number.isFinite(roe) ? roe : 0,
       state: closed ? (p.status === 'liquidated' ? 'Liquidated' : 'Closed') : 'Open',
       ts: closed && p.closed_at ? new Date(p.closed_at) : new Date(),
+      qty: p.qty == null ? null : Number(p.qty),
+      openedAt: p.created_at ? new Date(p.created_at) : null,
     };
   }
 
   const fmtP = (sym, v) => (v == null || v === '' ? '—' : (typeof fmtPrice === 'function' ? fmtPrice(sym, v) : String(v)));
+
+  // Caption for the photo Telegram sends: the full position details, one
+  // item per line, in English. Times are the trade's own timestamps in
+  // Asia/Tehran, labelled so recipients know the timezone. The USDT
+  // amount follows the same "Show amount" toggle as the card — ROE % is
+  // always shown, the USDT line only when showAmount is true. Any field
+  // the data does not have is left out rather than guessed. Well under
+  // Telegram's 1024-character photo-caption limit.
+  const fmtTehran = (date) => new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Tehran', day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  }).format(date);
+
+  function fmtDuration(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    if (h >= 24) return `${Math.floor(h / 24)}d ${h % 24}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m`;
+    return `${s}s`;
+  }
+
+  function buildCaption(d, showAmount) {
+    const pair = d.symbol.replace('USDT', '/USDT');
+    const base = d.symbol.replace('USDT', '');
+    const lines = [`${pair} ${d.side.toUpperCase()} ${d.leverage}x`];
+    lines.push(`Entry: ${fmtP(d.symbol, d.entry)}`);
+    if (d.exit != null) lines.push(`${d.exitLabel}: ${fmtP(d.symbol, d.exit)}`);
+    if (d.qty != null && Number.isFinite(d.qty) && typeof fmtQty === 'function') {
+      lines.push(`Size: ${fmtQty(d.symbol, d.qty)} ${base}`);
+    }
+    lines.push(`ROE: ${d.roe >= 0 ? '+' : '−'}${Math.abs(d.roe).toFixed(2)}%`);
+    if (showAmount) {
+      lines.push(`PnL: ${d.pnl >= 0 ? '+' : '−'}${Math.abs(d.pnl).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`);
+    }
+    if (d.state !== 'Open' && d.ts && !Number.isNaN(d.ts.getTime())) {
+      lines.push(`Closed: ${fmtTehran(d.ts)} (Asia/Tehran)`);
+    } else if (d.state === 'Open' && d.openedAt && !Number.isNaN(d.openedAt.getTime())) {
+      lines.push(`Opened: ${fmtTehran(d.openedAt)} (Asia/Tehran)`);
+    }
+    if (d.state !== 'Open' && d.openedAt && !Number.isNaN(d.openedAt.getTime()) && d.ts && !Number.isNaN(d.ts.getTime())) {
+      lines.push(`Held: ${fmtDuration(d.ts - d.openedAt)}`);
+    }
+    lines.push('AVENRA');
+    return lines.join('\n');
+  }
 
   function draw(canvas, d, { showAmount }) {
     const ctx = canvas.getContext('2d');
@@ -196,7 +242,52 @@
       if (!blob) return toast('Could not create the picture', 'err');
       const name = `avenra-${d.symbol.toLowerCase()}-${Date.now()}.png`;
       const file = new File([blob], name, { type: 'image/png' });
-      // 1. The system share sheet, attempted directly: do NOT gate on
+      const tg = window.Telegram && window.Telegram.WebApp;
+      // 1. Telegram's native chat picker. The server prepares the message
+      // (upload once to Telegram, delete the storage message at once) and
+      // hands back a prepared id; shareMessage opens the picker. Await
+      // the outcome via the callback and/or the shareMessageSent /
+      // shareMessageFailed events. 'sent' -> toast and stop. 'failed' ->
+      // fall through to the older paths. 'unknown' (picker open, no event
+      // within 3s) -> stop: the picker itself is the feedback, and a
+      // fallback popping up under it would be wrong.
+      if (tg && typeof tg.isVersionAtLeast === 'function' && tg.isVersionAtLeast('8.0') && typeof tg.shareMessage === 'function') {
+        try {
+          const fd = new FormData();
+          fd.append('photo', blob, name);
+          fd.append('caption', buildCaption(d, showAmount));
+          const res = await fetch('/api/share/prepare', {
+            method: 'POST',
+            headers: { 'X-Telegram-Init-Data': tgInitData() },
+            body: fd,
+          });
+          if (!res.ok) throw new Error('prepare failed: ' + res.status);
+          const data = await res.json();
+          if (!data || !data.prepared_id) throw new Error('no prepared id');
+          const outcome = await new Promise((resolve) => {
+            let done = false;
+            const finish = (v) => { if (!done) { done = true; resolve(v); } };
+            let onSent = null, onFailed = null;
+            if (typeof tg.onEvent === 'function' && typeof tg.offEvent === 'function') {
+              onSent = () => { tg.offEvent('shareMessageSent', onSent); tg.offEvent('shareMessageFailed', onFailed); finish('sent'); };
+              onFailed = () => { tg.offEvent('shareMessageSent', onSent); tg.offEvent('shareMessageFailed', onFailed); finish('failed'); };
+              tg.onEvent('shareMessageSent', onSent);
+              tg.onEvent('shareMessageFailed', onFailed);
+            }
+            try {
+              const r = tg.shareMessage(data.prepared_id, (ok) => finish(ok ? 'sent' : 'failed'));
+              if (r === false) finish('failed');
+            } catch (e) { finish('failed'); }
+            setTimeout(() => finish('unknown'), 3000);
+          });
+          if (outcome === 'sent') { toast('Shared'); return; }
+          if (outcome === 'unknown') return;
+          // 'failed' falls through to the older paths below.
+        } catch (e) {
+          // Prepare/share failed — fall through to the older paths.
+        }
+      }
+      // 2. The system share sheet, attempted directly: do NOT gate on
       // navigator.canShare({files}) — it wrongly returns false in
       // environments where share() works. AbortError means the user
       // dismissed the sheet: silent, no fallback. Any other error
@@ -209,17 +300,16 @@
           if (err && err.name === 'AbortError') return;
         }
       }
-      // 2. No share API here (Telegram's Android WebView has none — the
+      // 3. No share API here (Telegram's Android WebView has none — the
       // Web Share API is not implemented in Android System WebView).
       // Open the picture full-screen: a long-press on it brings up the
       // native menu to save or share it.
-      const tg = window.Telegram && window.Telegram.WebApp;
       if (tg) {
         openViewer();
         toast("Sharing isn't available inside Telegram — long-press the picture to save or share it");
         return;
       }
-      // 3. Outside Telegram a plain download works.
+      // 4. Outside Telegram a plain download works.
       try {
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob); a.download = name;
@@ -248,5 +338,5 @@
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(go); else go();
   }
 
-  window.ShareCard = { open, describe };
+  window.ShareCard = { open, describe, buildCaption };
 })();

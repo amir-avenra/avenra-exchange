@@ -11,6 +11,7 @@ const { SYMBOLS, HOSTS } = require('./prices');
 const hyperliquid = require('./hyperliquid');
 const engine = require('./engine');
 const { verifyInitData, isAdminId } = require('./telegram');
+const { prepareSharePhoto, getUserAvatar } = require('./bot');
 const tradeEvents = require('./events');
 const alerts = require('./alerts');
 const { createLimiter } = require('./ratelimit');
@@ -945,6 +946,138 @@ function createRouter(store, prices) {
       };
     });
     res.json({ positions });
+  }));
+
+  // ------------------------------------------------------- share preparation
+  // POST /api/share/prepare — Telegram native share for the result card.
+  // The client uploads the card PNG (multipart, memory only — never written
+  // to disk); the server hands it to Telegram via sendPhoto, deletes the
+  // storage message at once, and returns a prepared-message id the client
+  // passes to Telegram.WebApp.shareMessage(). See prepareSharePhoto() in
+  // src/bot.js. The user id comes from the verified initData
+  // (requireIdentity), never from a client-supplied field.
+  const SHARE_MAX_PNG = 2 * 1024 * 1024;
+  const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  function shareHeader(req, name) {
+    if (typeof req.get === 'function') {
+      const v = req.get(name);
+      if (v) return String(v);
+    }
+    const h = req.headers || {};
+    return String(h[name.toLowerCase()] || h[name] || '');
+  }
+
+  // Minimal dependency-free multipart parser: splits the raw body on the
+  // boundary and returns { fields, files } — binary-safe, no temp files.
+  function parseMultipart(buf, boundary) {
+    const out = { fields: {}, files: {} };
+    const sep = Buffer.from('--' + boundary);
+    let start = buf.indexOf(sep);
+    while (start !== -1) {
+      let pos = start + sep.length;
+      if (buf[pos] === 0x2d && buf[pos + 1] === 0x2d) break; // closing --
+      if (buf[pos] === 0x0d && buf[pos + 1] === 0x0a) pos += 2;
+      else if (buf[pos] === 0x0a) pos += 1;
+      const headEnd = buf.indexOf('\r\n\r\n', pos);
+      if (headEnd === -1) break;
+      const head = buf.slice(pos, headEnd).toString('latin1');
+      const nameM = /name="([^"]+)"/.exec(head);
+      if (!nameM) break;
+      const dataStart = headEnd + 4;
+      let dataEnd = buf.indexOf(sep, dataStart);
+      if (dataEnd === -1) break;
+      if (buf[dataEnd - 2] === 0x0d && buf[dataEnd - 1] === 0x0a) dataEnd -= 2;
+      else if (buf[dataEnd - 1] === 0x0a) dataEnd -= 1;
+      const value = buf.slice(dataStart, dataEnd);
+      const fileM = /filename="([^"]*)"/.exec(head);
+      if (fileM) out.files[nameM[1]] = { filename: fileM[1], data: value };
+      else out.fields[nameM[1]] = value.toString('utf8');
+      start = buf.indexOf(sep, dataEnd);
+    }
+    return out;
+  }
+
+  // Raw body as a Buffer. In production req is a stream (the global JSON
+  // parser skips non-JSON content types, so multipart arrives untouched);
+  // the test harness passes the body Buffer directly on req.body.
+  function readShareBody(req, limit) {
+    if (Buffer.isBuffer(req.body)) {
+      return Promise.resolve(req.body.length > limit ? null : req.body);
+    }
+    if (typeof req.on !== 'function') return Promise.resolve(null);
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      let tooBig = false;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total > limit) { tooBig = true; return; }
+        chunks.push(c);
+      });
+      req.on('end', () => resolve(tooBig ? null : Buffer.concat(chunks)));
+      req.on('error', reject);
+    });
+  }
+
+  router.post('/share/prepare', (req, res) => {
+    const idn = requireIdentity(req, res, 'trade');
+    if (!idn) return;
+    return (async () => {
+      const ctype = shareHeader(req, 'content-type');
+      const bm = /multipart\/form-data;\s*boundary=(?:"([^"]+)"|([^;]+))/.exec(ctype);
+      if (!bm) return res.status(400).json({ error: 'multipart form-data with a photo field is required' });
+      const body = await readShareBody(req, SHARE_MAX_PNG + 64 * 1024);
+      if (!body) return res.status(413).json({ error: 'photo too large (max 2MB)' });
+      const parts = parseMultipart(body, (bm[1] || bm[2] || '').trim());
+      const file = parts.files.photo;
+      if (!file || !file.data || file.data.length === 0) {
+        return res.status(400).json({ error: 'photo field is required' });
+      }
+      if (file.data.length > SHARE_MAX_PNG) {
+        return res.status(413).json({ error: 'photo too large (max 2MB)' });
+      }
+      if (!file.data.slice(0, 8).equals(PNG_MAGIC)) {
+        return res.status(400).json({ error: 'photo must be a PNG image' });
+      }
+      const caption = String(parts.fields.caption || '');
+      if (!caption) return res.status(400).json({ error: 'caption is required' });
+      if (caption.length > 1024) return res.status(400).json({ error: 'caption too long (max 1024 characters)' });
+      try {
+        const preparedId = await prepareSharePhoto({ pngBuffer: file.data, caption, userId: idn.tgId });
+        res.json({ prepared_id: preparedId });
+      } catch (e) {
+        if (e && /not configured/i.test(e.message || '')) {
+          return res.status(503).json({ error: 'Telegram sharing is not configured on this server' });
+        }
+        console.error('share prepare failed:', e && e.message);
+        res.status(502).json({ error: 'Telegram sharing failed, try the download instead' });
+      }
+    })().catch((e) => {
+      console.error('share prepare error:', e);
+      if (!res.headersSent) res.status(500).json({ error: 'internal error' });
+    });
+  });
+
+  // GET /api/avatar — the user's own Telegram profile photo, served by
+  // the server so initData photo_url is not the only source (it is often
+  // empty even for public photos). The bot token never leaves the server:
+  // the photo is downloaded by the server and returned as a data URL.
+  // No photo -> 404; the client keeps the initial-letter fallback.
+  router.get('/avatar', asyncHandler(async (req, res) => {
+    const idn = requireIdentity(req, res, 'read');
+    if (!idn) return;
+    try {
+      const photo = await getUserAvatar(idn.tgId);
+      if (!photo) return res.status(404).json({ error: 'no profile photo' });
+      res.json({ data_url: `data:${photo.contentType};base64,${photo.buffer.toString('base64')}` });
+    } catch (e) {
+      if (e && /not configured/i.test(e.message || '')) {
+        return res.status(503).json({ error: 'Telegram avatar lookup is not configured on this server' });
+      }
+      console.error('avatar lookup failed:', e && e.message);
+      res.status(502).json({ error: 'could not load profile photo' });
+    }
   }));
 
   return router;
