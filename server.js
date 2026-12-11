@@ -10,6 +10,7 @@ const prices = require('./src/prices');
 const engine = require('./src/engine');
 const alerts = require('./src/alerts');
 const { createRouter } = require('./src/routes');
+const { avatarRouter } = require('./src/avatars');
 const { startBot } = require('./src/bot');
 
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
@@ -105,6 +106,10 @@ function startServer(store) {
   });
 
   app.use(express.static(PUBLIC_DIR, { maxAge: '1h', index: false }));
+
+  // Telegram profile photos, cached on disk (see src/avatars.js): served
+  // same-origin with a 1-day browser cache so a refresh is instant.
+  app.use('/avatars', avatarRouter());
 
   // Health for uptime monitors. Deliberately minimal: no prices, no
   // internals. Liveness is about the server + database only: 200 while

@@ -21,17 +21,19 @@
   // served from a Telegram CDN host was blocked and the image fell back
   // to the initial. The CSP now matches the casino's list (server.js
   // img-src). The server copy (GET /api/avatar: the bot fetches the
-  // profile photo with its token and serves the bytes; see src/bot.js
-  // getUserAvatar) stays the fallback, but it is now fetched
-  // proactively at load — like the casino fetches at login — instead of
-  // only when photo_url is already known to be missing. The old code had
-  // two more traps: (1) both avatars' onerror handlers raced on one
-  // throttled fetch, so only the first got the photo; (2) one transient
-  // failure hid the photo for the whole session. Both are fixed:
-  // concurrent callers share one in-flight request, a confirmed "no
-  // photo" (404) is cached for 60s, and a transient failure retries
-  // once after 20s (at most 2 retries per session).
-  let avatarServer = null;        // data URL from GET /api/avatar, once loaded
+  // profile photo with its token and serves it) is now a CACHED
+  // same-origin URL (/avatars/<tgid>.jpg, 1-day browser cache — see
+  // src/avatars.js, same model as the casino's data/avatars), not a
+  // base64 data URL fetched from Telegram on every load: the first load
+  // downloads it once, every refresh after that is instant from the
+  // browser cache. The old code had two more traps: (1) both avatars'
+  // onerror handlers raced on one throttled fetch, so only the first
+  // got the photo; (2) one transient failure hid the photo for the
+  // whole session. Both are fixed: concurrent callers share one
+  // in-flight request, a confirmed "no photo" (404) is cached for 60s,
+  // and a transient failure retries once after 20s (at most 2 retries
+  // per session).
+  let avatarServer = null;        // cached same-origin URL from GET /api/avatar, once loaded
   let avatarServerPromise = null; // in-flight fetch, shared by both avatars
   let avatarServerMissAt = 0;     // last 404 ("no photo") — don't re-ask for 60s
   let avatarServerFailAt = 0;     // last transient failure — don't re-ask for 15s
@@ -45,7 +47,10 @@
     if (now - avatarServerMissAt < 60000) return Promise.resolve(null); // confirmed no photo
     if (now - avatarServerFailAt < 15000) return Promise.resolve(null); // failed recently, retry is scheduled
     avatarServerPromise = api('/api/avatar').then((data) => {
-      avatarServer = (data && data.data_url) || null;
+      // The server returns a cached same-origin URL ({ url }) — or a
+      // one-off data URL ({ data_url }) when the photo type can't be
+      // cached. Either way it is the photo itself, not an initial.
+      avatarServer = (data && (data.url || data.data_url)) || null;
       if (!avatarServer) avatarServerMissAt = Date.now(); // empty answer = no photo
       return avatarServer;
     }).catch(() => {
@@ -73,7 +78,7 @@
   // allowServerFallback: when the photo is a Telegram photo_url and the
   // image fails to load (blocked URL, dead link), try the server copy
   // once before giving up to the initial. Never set for a server photo
-  // itself — a failed data URL has nothing left to fall back to.
+  // itself — a failed cached URL has nothing left to fall back to.
   function setAvatar(node, photo, letter, allowServerFallback) {
     if (!node) return;
     if (photo) {
@@ -100,9 +105,14 @@
     const photo = tu.photo_url || avatarServer;
     // A photo_url (any Telegram host — the CSP allows them all now) may
     // still fail to load; the server copy is the fallback. A server photo
-    // (data URL) has no further fallback.
-    setAvatar(el('profile-avatar'), photo, letter, !avatarServer && !!tu.photo_url);
-    setAvatar(el('profile-avatar-big'), photo, letter, !avatarServer && !!tu.photo_url);
+    // (cached same-origin URL) has no further fallback.
+    // The fallback flag means "the img being set is the photo_url one":
+    // it must be !!tu.photo_url alone. The old condition (!avatarServer
+    // && !!tu.photo_url) wrongly disabled the fallback exactly when the
+    // server copy was already warmed and ready — a failed photo_url then
+    // fell straight to the initial letter instead of the server photo.
+    setAvatar(el('profile-avatar'), photo, letter, !!tu.photo_url);
+    setAvatar(el('profile-avatar-big'), photo, letter, !!tu.photo_url);
     // Pre-warm the server copy (like the casino fetches at login) so it
     // is already cached if the photo_url image fails; the apply step
     // below only runs when there is no photo_url at all.
@@ -323,6 +333,10 @@
 
   let homeTimer = null;
   function init() {
+    // Warm the cached server avatar at once (before the first data load
+    // finishes), so renderIdentity usually already has the photo URL and
+    // a refresh doesn't flash the initial letter.
+    fetchServerAvatar();
     // Quick actions and the "next step" card are plain links to routes.
     document.addEventListener('click', (e) => {
       const go = e.target.closest && e.target.closest('[data-go-route]');

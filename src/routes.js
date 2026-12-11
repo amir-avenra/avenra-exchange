@@ -11,7 +11,8 @@ const { SYMBOLS, HOSTS } = require('./prices');
 const hyperliquid = require('./hyperliquid');
 const engine = require('./engine');
 const { verifyInitData, isAdminId } = require('./telegram');
-const { prepareSharePhoto, getUserAvatar } = require('./bot');
+const { prepareSharePhoto } = require('./bot');
+const { ensureAvatar } = require('./avatars');
 const tradeEvents = require('./events');
 const alerts = require('./alerts');
 const { createLimiter } = require('./ratelimit');
@@ -1068,18 +1069,22 @@ function createRouter(store, prices) {
     });
   });
 
-  // GET /api/avatar — the user's own Telegram profile photo, served by
-  // the server so initData photo_url is not the only source (it is often
-  // empty even for public photos). The bot token never leaves the server:
-  // the photo is downloaded by the server and returned as a data URL.
-  // No photo -> 404; the client keeps the initial-letter fallback.
+  // GET /api/avatar — the user's own Telegram profile photo. The server
+  // downloads it once (the bot token never leaves the server) and caches
+  // it on disk under data/avatars (AVATARS ONLY — the share-card photo is
+  // never written to disk), serving it same-origin at /avatars/<tgid>.jpg
+  // with a 1-day browser cache, so a refresh is instant from the browser
+  // cache instead of re-fetching from Telegram. A cached file older than
+  // a day is served at once and re-fetched in the background. No photo
+  // -> 404; the client keeps the initial-letter fallback.
   router.get('/avatar', asyncHandler(async (req, res) => {
     const idn = requireIdentity(req, res, 'read');
     if (!idn) return;
     try {
-      const photo = await getUserAvatar(idn.tgId);
-      if (!photo) return res.status(404).json({ error: 'no profile photo' });
-      res.json({ data_url: `data:${photo.contentType};base64,${photo.buffer.toString('base64')}` });
+      const result = await ensureAvatar(process.env.TELEGRAM_BOT_TOKEN, idn.tgId);
+      if (!result) return res.status(404).json({ error: 'no profile photo' });
+      if (result.url) return res.json({ url: result.url });
+      return res.json({ data_url: result.dataUrl });
     } catch (e) {
       if (e && /not configured/i.test(e.message || '')) {
         return res.status(503).json({ error: 'Telegram avatar lookup is not configured on this server' });

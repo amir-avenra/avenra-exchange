@@ -777,7 +777,14 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     assert.ok(!openCap.includes('Closed:'), openCap);
   });
 
-  // ---- Avatar fallback: GET /api/avatar ----
+  // ---- Avatar cache: GET /api/avatar (disk cache, same-origin URL) ----
+  // The cache dir is a fresh temp dir for this run: the avatars module
+  // resolves it lazily from AVATAR_CACHE_DIR, so this takes effect even
+  // though the module was already required. Removed after the avatar tests.
+  const fs = require('fs');
+  const os = require('os');
+  const AVATAR_CACHE_TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'exchange-avatar-test-'));
+  process.env.AVATAR_CACHE_DIR = AVATAR_CACHE_TMP;
   const AVATAR_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
   function stubAvatar({ hasPhoto = true, fail = false } = {}) {
     const calls = [];
@@ -814,17 +821,38 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
     } finally { av.restore(); }
   });
 
-  await t('avatar: returns the photo as a data URL, token never exposed', async () => {
+  await t('avatar: caches the photo on disk, returns a same-origin URL, second call is a cache hit', async () => {
     const { router } = await setup();
     const av = stubAvatar();
     try {
       const r = await call(router, 'GET', '/avatar', { id: 33 });
       assert.strictEqual(r.status, 200, JSON.stringify(r.body));
-      assert.strictEqual(r.body.data_url, 'data:image/jpeg;base64,' + AVATAR_JPEG.toString('base64'));
+      assert.strictEqual(r.body.url, '/avatars/33.jpg');
+      assert.ok(!('data_url' in r.body), 'no base64 data URL anymore');
       assert.ok(!JSON.stringify(r.body).includes('test-token'), 'bot token never leaves the server');
       assert.ok(av.calls.some((u) => u.includes('/file/bot')), 'bytes downloaded server-side');
+      const cached = fs.readFileSync(path.join(AVATAR_CACHE_TMP, '33.jpg'));
+      assert.ok(cached.equals(AVATAR_JPEG), 'cached file holds the exact Telegram bytes');
+      // Second call: same URL, zero further Telegram calls (served from cache).
+      const callsBefore = av.calls.length;
+      const r2 = await call(router, 'GET', '/avatar', { id: 33 });
+      assert.strictEqual(r2.status, 200);
+      assert.strictEqual(r2.body.url, '/avatars/33.jpg');
+      assert.strictEqual(av.calls.length, callsBefore, 'cache hit made no Telegram calls');
     } finally { av.restore(); }
   });
+
+  await t('avatar: confirmed no-photo is not re-asked for an hour', async () => {
+    const { router } = await setup();
+    const av = stubAvatar({ hasPhoto: false });
+    try {
+      assert.strictEqual((await call(router, 'GET', '/avatar', { id: 34 })).status, 404);
+      const callsBefore = av.calls.length;
+      assert.strictEqual((await call(router, 'GET', '/avatar', { id: 34 })).status, 404);
+      assert.strictEqual(av.calls.length, callsBefore, 'missing cache made no Telegram calls');
+    } finally { av.restore(); }
+  });
+  fs.rmSync(AVATAR_CACHE_TMP, { recursive: true, force: true });
 
   console.log(`\n${passed} passed`);
 })();
