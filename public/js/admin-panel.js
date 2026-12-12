@@ -58,9 +58,85 @@
         kpi('Fees 24h', fmtUsd(n(d.fees_24h)), `${fmtNum(n(d.total_trades), 0)} trades all-time`) +
         kpi('Liquidations 24h', fmtNum(n(d.liquidations_24h), 0), 'forced closes', n(d.liquidations_24h) ? 'bad' : '');
       renderHealth(d.health || {});
+      renderErrors(d.errors);
     } catch (err) {
       el('admin-stats').innerHTML = `<p class="empty">${esc(err.message)}</p>`;
     }
+  }
+
+
+  // ---- server errors (from the overview) ----------------------------------
+  function renderErrors(e) {
+    const box = el('admin-errors');
+    if (!box || !e) return;
+    const max = Math.max(1, ...e.hourly);
+    const bars = e.hourly.map((v, i) => `<i style="height:${Math.max(v ? 12 : 3, Math.round(v / max * 100))}%" class="${v ? 'on' : ''}" title="${v} error${v === 1 ? '' : 's'}, ${24 - i}h ago"></i>`).join('');
+    const top = e.top_routes.length
+      ? e.top_routes.map((r) => `<div class="srow"><span><b>${esc(r.route)}</b><br><small>last ${ago(r.last)}</small></span><span class="srow-r"><b>${fmtNum(r.count, 0)}</b></span></div>`).join('')
+      : '';
+    const recent = e.recent.length
+      ? '<h5 class="sub-h">Latest errors</h5>' + e.recent.map((r) => `<div class="srow"><span><b>${esc(r.route)}</b><br><small>${esc(r.message)}</small></span><span class="srow-r"><small>${ago(r.at)}</small></span></div>`).join('')
+      : '';
+    box.innerHTML = `<div class="kpis kpis2">${kpi('Server errors 24h', fmtNum(e.errors_24h, 0), e.errors_24h ? 'something failed on the server' : 'none, all good', e.errors_24h ? 'bad' : '')}${kpi('Rate-limited 24h', fmtNum(e.rate_limited_24h, 0), 'requests refused: too many', e.rate_limited_24h > 50 ? 'warn' : '')}</div>`
+      + `<div class="err-bars" role="img" aria-label="Server errors per hour, last 24 hours">${bars}</div><div class="err-axis"><span>24h ago</span><span>now</span></div>`
+      + (top ? '<h5 class="sub-h">Where they happen</h5>' + top : '') + recent
+      + '<p class="note" style="margin:8px 0 0">Counted since the server last started.</p>';
+  }
+
+  // ---- 30-day trends -------------------------------------------------------
+  const trend = { metric: 'volume', days: 30, data: null, sel: null };
+  const TREND_LABEL = { volume: 'Volume', new_users: 'New users', active_users: 'Active users' };
+  async function loadTrends() {
+    const box = el('trend-chart');
+    if (!box) return;
+    try {
+      const d = await api('/api/admin/trends?days=' + trend.days);
+      trend.data = d.series; trend.sel = null;
+      drawTrend();
+    } catch (err) { box.innerHTML = `<p class="empty">${esc(err.message)}</p>`; }
+  }
+  function drawTrend() {
+    const box = el('trend-chart'), sum = el('trend-sum');
+    const rows = trend.data || [];
+    if (!rows.length) return;
+    const val = (r) => Number(r[trend.metric] || 0);
+    const isUsd = trend.metric === 'volume';
+    const fmtV = (v) => isUsd ? fmtUsd(v) : fmtNum(v, 0);
+    const total = rows.reduce((s, r) => s + (trend.metric === 'active_users' ? 0 : val(r)), 0);
+    const peak = rows.reduce((m, r) => (val(r) > val(m) ? r : m), rows[0]);
+    const last = rows[rows.length - 1];
+    const sel = trend.sel != null ? rows[trend.sel] : null;
+    sum.innerHTML = sel
+      ? `<b>${fmtV(val(sel))}</b><span>${esc(sel.day)}</span>`
+      : (trend.metric === 'active_users'
+        ? `<b>${fmtV(val(last))}</b><span>today · best day ${fmtV(val(peak))} (${esc(peak.day.slice(5))})</span>`
+        : `<b>${fmtV(total)}</b><span>in ${trend.days} days · best day ${fmtV(val(peak))} (${esc(peak.day.slice(5))})</span>`);
+    const W = 320, H = 120, padB = 16, n = rows.length, gap = n > 45 ? 1 : 2;
+    const bw = (W - gap * (n - 1)) / n;
+    const max = Math.max(1, ...rows.map(val));
+    const bars = rows.map((r, i) => {
+      const h = Math.max(val(r) ? 2 : 0.5, (val(r) / max) * (H - padB - 6));
+      const x = i * (bw + gap), y = H - padB - h;
+      return `<rect class="tr-bar${trend.sel === i ? ' sel' : ''}" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${bw.toFixed(2)}" height="${h.toFixed(2)}" rx="${Math.min(2, bw / 2).toFixed(1)}" data-i="${i}"/>`;
+    }).join('');
+    const hit = rows.map((r, i) => `<rect class="tr-hit" x="${(i * (bw + gap) - gap / 2).toFixed(2)}" y="0" width="${(bw + gap).toFixed(2)}" height="${H - padB}" data-i="${i}"/>`).join('');
+    box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+      <line class="tr-grid" x1="0" x2="${W}" y1="${H - padB}" y2="${H - padB}"/>${bars}${hit}</svg>
+      <div class="tr-axis"><span>${esc(rows[0].day.slice(5))}</span><span>${esc(rows[Math.floor(n / 2)].day.slice(5))}</span><span>${esc(last.day.slice(5))}</span></div>`;
+    box.setAttribute('aria-label', `${TREND_LABEL[trend.metric]} per day, last ${trend.days} days`);
+  }
+  function bindTrends() {
+    const panel = el('admin-trend-panel');
+    if (!panel || panel.dataset.bound) return;
+    panel.dataset.bound = '1';
+    panel.addEventListener('click', (e) => {
+      const m = e.target.closest('#trend-metric [data-m]');
+      if (m) { trend.metric = m.dataset.m; trend.sel = null; document.querySelectorAll('#trend-metric .chip').forEach((b) => b.classList.toggle('active', b === m)); return drawTrend(); }
+      const d = e.target.closest('#trend-range [data-d]');
+      if (d) { trend.days = Number(d.dataset.d); document.querySelectorAll('#trend-range .chip').forEach((b) => b.classList.toggle('active', b === d)); return loadTrends(); }
+      const bar = e.target.closest('[data-i]');
+      if (bar) { const i = Number(bar.dataset.i); trend.sel = trend.sel === i ? null : i; drawTrend(); }
+    });
   }
 
   const LEVEL_ICON = { critical: '🚨', warn: '⚠️', info: 'ℹ️' };
@@ -576,7 +652,7 @@
   }
 
   function refreshTab() {
-    if (tab === 'overview') { loadOverview(); loadAlerts(); }
+    if (tab === 'overview') { bindTrends(); loadOverview(); loadAlerts(); loadTrends(); }
     else if (tab === 'users') loadUsers();
     else if (tab === 'positions') loadPositions();
     else if (tab === 'audit') loadAudit();

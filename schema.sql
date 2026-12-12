@@ -166,3 +166,7 @@ CREATE INDEX IF NOT EXISTS idx_price_alerts_uid ON price_alerts (uid, id DESC);
 
 -- ---- v3.5: language of Telegram messages sent to the user ('en' | 'fa') ----
 ALTER TABLE user_prefs ADD COLUMN IF NOT EXISTS lang TEXT NOT NULL DEFAULT 'en';
+
+-- v3.6: leaderboard opt-out (aliases only; users can hide themselves)
+ALTER TABLE user_prefs ADD COLUMN IF NOT EXISTS lb_hidden BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_futures_closed_at ON futures_positions (closed_at) WHERE status <> 'open';

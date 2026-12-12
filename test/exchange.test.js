@@ -852,7 +852,107 @@ const usdt = async (s, u = 'tg:1') => D((await s.getBalances(u)).USDT || '0');
       assert.strictEqual(av.calls.length, callsBefore, 'missing cache made no Telegram calls');
     } finally { av.restore(); }
   });
+
+  await t('admin trends: 30 daily points, no gaps, counts users + volume; 403 for users', async () => {
+    const { store, router } = await setup();
+    await store.ensureAccount('tg:5'); await store.ensureAccount('tg:6');
+    await call(router, 'POST', '/spot/order', { id: 1, body: { symbol: 'BTCUSDT', side: 'buy', type: 'market', qty: '0.01' } });
+    let r = await call(router, 'GET', '/admin/trends', { id: 999 });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.strictEqual(r.body.days, 30); assert.strictEqual(r.body.series.length, 30);
+    const last = r.body.series[29];
+    assert.ok(last.new_users >= 2, 'today has the new users'); assert.ok(Number(last.volume) > 0, 'today has volume'); assert.ok(last.trades >= 1 && last.active_users >= 1);
+    for (let i = 1; i < 30; i++) assert.ok(r.body.series[i].day > r.body.series[i - 1].day, 'ordered days');
+    assert.strictEqual((await call(router, 'GET', '/admin/trends', { id: 999, query: { days: '7' } })).body.series.length, 7);
+    assert.strictEqual((await call(router, 'GET', '/admin/trends', { id: 999, query: { days: '1000' } })).body.series.length, 30, 'unknown range -> 30');
+    assert.strictEqual((await call(router, 'GET', '/admin/trends', { id: 1 })).status, 403);
+  });
+
+  await t('error counter: 5xx + 429 counted, safe messages, burst alert, overview exposes it', async () => {
+    const errors = require('../src/errors');
+    const alertsMod = require('../src/alerts');
+    const { router } = await setup();
+    errors.reset(); alertsMod.reset();
+    const sent = []; alertsMod.setSender(async (x) => { sent.push(x); });
+    const req = { method: 'POST', route: { path: '/futures/open' }, path: '/futures/open' };
+    for (let i = 0; i < 3; i++) errors.record(req, 500, new Error('boom bot123456:ABC-def and postgres://u:p@h/db'));
+    errors.record(req, 429); errors.record(req, 404); errors.record(req, 200);
+    let s = errors.summary();
+    assert.strictEqual(s.errors_24h, 3); assert.strictEqual(s.rate_limited_24h, 1);
+    assert.strictEqual(s.top_routes[0].route, 'POST /futures/open'); assert.strictEqual(s.top_routes[0].count, 3);
+    assert.ok(!/ABC-def|u:p@/.test(JSON.stringify(s)), 'tokens and db urls never stored');
+    assert.strictEqual(s.hourly.length, 24); assert.strictEqual(s.hourly[23], 3);
+    for (let i = 0; i < 8; i++) errors.record(req, 500, new Error('x'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(alertsMod.list().some((a) => a.kind === 'error_burst'), 'burst raises an admin alert');
+    const o = await call(router, 'GET', '/admin/overview', { id: 999 });
+    assert.ok(o.body.errors && o.body.errors.errors_24h >= 11);
+    errors.reset(); alertsMod.reset(); alertsMod.setSender(async () => {});
+  });
   fs.rmSync(AVATAR_CACHE_TMP, { recursive: true, force: true });
+
+  await t('v3.6 leaderboard: aliases only, >=3 closed trades, hidden/frozen excluded, metrics, opt-out', async () => {
+    const { store, prices, router } = await setup();
+    for (const u of [11, 12, 13, 14]) await store.ensureAccount('tg:' + u);
+    const mk = async (uid, n, up) => { for (let i = 0; i < n; i++) {
+      prices.p.BTCUSDT = '100000';
+      await store.adminCredit(uid, 'USDT', '1000', 'test', 'seed');
+      const o = await call(router, 'POST', '/futures/open', { id: Number(uid.slice(3)), body: { symbol: 'BTCUSDT', side: 'long', leverage: 2, amount: '100' } });
+      assert.strictEqual(o.status, 200, JSON.stringify(o.body));
+      prices.p.BTCUSDT = String(up ? 101000 : 99000);
+      const c = await call(router, 'POST', '/futures/close', { id: Number(uid.slice(3)), body: { positionId: o.body.position ? o.body.position.id : o.body.id } });
+      assert.strictEqual(c.status, 200, JSON.stringify(c.body));
+    } };
+    await mk('tg:11', 3, true); await mk('tg:12', 3, false); await mk('tg:13', 2, true); await mk('tg:14', 3, true);
+    let r = await call(router, 'GET', '/leaderboard', { id: 11 });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.strictEqual(r.body.total, 3, 'tg:13 has only 2 trades');
+    assert.strictEqual(r.body.top[0].rank, 1); assert.ok(Number(r.body.top[0].profit) > 0);
+    assert.ok(Number(r.body.top[2].profit) < 0, 'loser is last');
+    assert.ok(!/tg:1\d|\b1[1-4]\b/.test(JSON.stringify(r.body).replace(/"(rank|trades|total|min_trades|days|of)":\d+/g, '').replace(/(Falcon|Tiger|Wolf|Fox|Eagle|Panda|Lynx|Otter|Hawk|Bear|Cobra|Raven|Shark|Dolphin|Leopard|Whale)\s\d+/g, '').replace(/[\u0600-\u06FF\u200c\s]+\d+/g, '')), 'no uid leaks');
+    assert.ok(r.body.top.some((x) => x.you), 'caller flagged'); assert.strictEqual(r.body.me.rank, r.body.top.find((x) => x.you).rank);
+    let r13 = await call(router, 'GET', '/leaderboard', { id: 13 });
+    assert.strictEqual(r13.body.me.qualified, false); assert.strictEqual(r13.body.me.trades_needed, 1); assert.strictEqual(r13.body.me.rank, null);
+    assert.strictEqual((await call(router, 'GET', '/leaderboard', { id: 11, query: { metric: 'return' } })).body.metric, 'return');
+    assert.strictEqual((await call(router, 'POST', '/prefs/leaderboard', { id: 11, body: { hidden: 'yes' } })).status, 400);
+    assert.strictEqual((await call(router, 'POST', '/prefs/leaderboard', { id: 14, body: { hidden: true } })).body.lb_hidden, true);
+    r = await call(router, 'GET', '/leaderboard', { id: 11 });
+    assert.strictEqual(r.body.total, 2, 'hidden user left'); assert.ok(!r.body.top.some((x) => x.alias.en === r13.body.me.alias.en));
+    assert.strictEqual((await call(router, 'GET', '/leaderboard', { id: 14 })).body.me.hidden, true);
+    await store.setFrozen('tg:12', true, 'x', 'admin');
+    assert.strictEqual((await call(router, 'GET', '/leaderboard', { id: 11 })).body.total, 1, 'frozen excluded');
+  });
+
+  await t('v3.6 achievements: derived from history, streak by UTC day, survivor needs a later trade', async () => {
+    const { store, prices, router } = await setup();
+    await store.ensureAccount('tg:21');
+    let r = await call(router, 'GET', '/achievements', { id: 21 });
+    assert.strictEqual(r.status, 200); assert.strictEqual(r.body.unlocked, 0); assert.strictEqual(r.body.total, 7);
+    prices.p.BTCUSDT = '100000';
+    await store.adminCredit('tg:21', 'USDT', '1000', 'test', 'seed');
+    const o = await call(router, 'POST', '/futures/open', { id: 21, body: { symbol: 'BTCUSDT', side: 'long', leverage: 2, amount: '100' } });
+    prices.p.BTCUSDT = '101000';
+    await call(router, 'POST', '/futures/close', { id: 21, body: { positionId: o.body.position ? o.body.position.id : o.body.id } });
+    r = await call(router, 'GET', '/achievements', { id: 21 });
+    const by = Object.fromEntries(r.body.achievements.map((a) => [a.id, a]));
+    assert.ok(by.first_trade.unlocked && by.first_win.unlocked, 'first trade + first win');
+    assert.ok(!by.ten_trades.unlocked && by.ten_trades.progress >= 1);
+    assert.ok(!by.streak_3.unlocked && !by.survivor.unlocked);
+    assert.deepStrictEqual(Object.keys(r.body.achievements[0]).sort(), ['id', 'progress', 'target', 'unlocked']);
+  });
+
+  await t('v3.6 achievements: streak edge cases + survivor logic (pure)', async () => {
+    const { router } = await setup();
+    const b = (o) => Object.fromEntries(router.buildAchievements({ trades: 0, symbols: 0, profit_closes: 0, days: [], liquidated_at: null, trades_after_liq: 0, ...o }).achievements.map((a) => [a.id, a]));
+    let a = b({ days: ['2026-03-01', '2026-03-02', '2026-03-04', '2026-03-05', '2026-03-06'], trades: 5 });
+    assert.ok(a.streak_3.unlocked && !a.streak_7.unlocked, 'gap breaks the streak: best run is 3');
+    a = b({ days: ['2026-02-27', '2026-02-28', '2026-03-01', '2026-03-02', '2026-03-03', '2026-03-04', '2026-03-05'], trades: 9 });
+    assert.ok(a.streak_7.unlocked, 'runs across month boundaries');
+    assert.ok(!b({ liquidated_at: '2026-03-01T00:00:00Z', trades_after_liq: 0 }).survivor.unlocked, 'liquidated but never traded again');
+    assert.ok(b({ liquidated_at: '2026-03-01T00:00:00Z', trades_after_liq: 2 }).survivor.unlocked);
+    assert.ok(!b({ trades_after_liq: 5 }).survivor.unlocked, 'no liquidation, no badge');
+    assert.ok(b({ symbols: 7 }).explorer.unlocked && b({ trades: 12 }).ten_trades.unlocked);
+  });
 
   await t('v3.4: server favorites, notify toggles, price alerts (validation, one-shot, limit)', async () => {
     const { store, prices, router } = await setup();

@@ -194,7 +194,7 @@ function createMemoryStore() {
   let alertSeq = 1;
   async function getPrefs(uid) {
     const p = prefsMap.get(uid) || { favorites: [], notify: {} };
-    return { favorites: [...p.favorites], notify: { ...NOTIFY_DEFAULT, ...p.notify }, lang: p.lang || 'en' };
+    return { favorites: [...p.favorites], notify: { ...NOTIFY_DEFAULT, ...p.notify }, lang: p.lang || 'en', lb_hidden: !!p.lb_hidden };
   }
   async function setPrefs(uid, patch) {
     if (!accounts.has(uid)) return null;
@@ -203,9 +203,42 @@ function createMemoryStore() {
       favorites: patch.favorites ? [...patch.favorites] : cur.favorites,
       notify: patch.notify ? { ...cur.notify, ...patch.notify } : cur.notify,
       lang: patch.lang || cur.lang || 'en',
+      lb_hidden: typeof patch.lb_hidden === 'boolean' ? patch.lb_hidden : !!cur.lb_hidden,
     };
     prefsMap.set(uid, next);
     return getPrefs(uid);
+  }
+  // v3.6: closed futures stats per user over the last N days (the route
+  // ranks/filters; the store only aggregates). Frozen + hidden flags are
+  // returned so the caller can exclude them but still show a user their own row.
+  async function leaderboardRows(days) {
+    const since = Date.now() - days * 86400000;
+    const by = new Map();
+    for (const p of positions.values()) {
+      if (p.status === 'open' || !p.closed_at || Date.parse(p.closed_at) < since) continue;
+      const r = by.get(p.uid) || { uid: p.uid, pnl: D(0), margin: D(0), trades: 0 };
+      r.pnl = r.pnl.plus(p.realized_pnl || 0); r.margin = r.margin.plus(p.margin || 0); r.trades += 1;
+      by.set(p.uid, r);
+    }
+    return [...by.values()].map((r) => {
+      const a = accounts.get(r.uid) || {}; const pr = prefsMap.get(r.uid) || {};
+      return { uid: r.uid, pnl: r.pnl.toString(), margin: r.margin.toString(), trades: r.trades, frozen: !!a.frozen, hidden: !!pr.lb_hidden };
+    });
+  }
+  // v3.6: raw facts for achievements (the route turns them into badges).
+  async function achievementStats(uid) {
+    const mine = trades.filter((t) => t.uid === uid);
+    const days = [...new Set(mine.map((t) => String(t.created_at).slice(0, 10)))].sort();
+    const closed = [...positions.values()].filter((p) => p.uid === uid && p.status !== 'open');
+    const liq = closed.filter((p) => p.status === 'liquidated').map((p) => p.closed_at).sort();
+    const liquidatedAt = liq.length ? liq[0] : null;
+    return {
+      trades: mine.length, days,
+      symbols: new Set(mine.map((t) => t.symbol)).size,
+      profit_closes: closed.filter((p) => D(p.realized_pnl || 0).gt(0)).length,
+      liquidated_at: liquidatedAt,
+      trades_after_liq: liquidatedAt ? mine.filter((t) => Date.parse(t.created_at) > Date.parse(liquidatedAt)).length : 0,
+    };
   }
   async function createAlert(uid, { symbol, direction, price }, maxActive) {
     if (!accounts.has(uid)) return null;
@@ -322,8 +355,27 @@ function createMemoryStore() {
     };
   }
 
+  // Per-day numbers for the admin trend chart (UTC days, oldest first, no gaps).
+  async function trends(days = 30) {
+    const out = [];
+    const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+    for (let i = days - 1; i >= 0; i--) {
+      const d0 = today.getTime() - i * 86400e3, d1 = d0 + 86400e3;
+      const inDay = (iso) => { const t = Date.parse(iso); return t >= d0 && t < d1; };
+      const ts = trades.filter((t) => inDay(t.created_at));
+      out.push({
+        day: new Date(d0).toISOString().slice(0, 10),
+        new_users: [...accounts.values()].filter((a) => inDay(a.created_at)).length,
+        trades: ts.length,
+        volume: ts.reduce((s, t) => s.plus(t.total || 0), D(0)).toString(),
+        active_users: new Set(ts.map((t) => t.uid)).size,
+      });
+    }
+    return out;
+  }
+
   async function audit(actor, action, detail) { audits.push({ at: now(), actor, action, detail }); if (audits.length > 500) audits.shift(); }
-  Object.assign(extra, { getPrefs, setPrefs, createAlert, listAlerts, cancelAlert, listActiveAlerts, triggerAlert, getUserMeta, setUserMeta, listUserMeta, setFrozen, auditLog, marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, audit, async ping() { return true; }, async close() {} });
+  Object.assign(extra, { getPrefs, setPrefs, leaderboardRows, achievementStats, createAlert, listAlerts, cancelAlert, listActiveAlerts, triggerAlert, getUserMeta, setUserMeta, listUserMeta, setFrozen, auditLog, marketSpot, placeLimitOrder, fillLimitOrder, cancelSpotOrder, openFutures, setProtection, settlePosition, adminCredit, getLedger, snapshotIfDue, getSnapshots, listUsersSummary, overview, trends, audit, async ping() { return true; }, async close() {} });
 
 
   const store = {

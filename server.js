@@ -10,6 +10,7 @@ const prices = require('./src/prices');
 const engine = require('./src/engine');
 const alerts = require('./src/alerts');
 const notify = require('./src/notify');
+const errors = require('./src/errors');
 const { createRouter } = require('./src/routes');
 const { avatarRouter } = require('./src/avatars');
 const { startBot } = require('./src/bot');
@@ -84,6 +85,7 @@ function startServer(store) {
   app.set('trust proxy', 1); // Render / nginx: real client IP for rate limits
   app.use(securityHeaders);
   app.use(express.json({ limit: '32kb' }));
+  app.use(errors.middleware); // counts 5xx / 429 per route for the admin Overview
 
   // Versioned app assets (?v=<commit>) are immutable: cache them hard.
   app.use((req, res, next) => {
@@ -136,6 +138,7 @@ function startServer(store) {
     if (err && err.type === 'entity.parse.failed') return res.status(400).json({ error: 'invalid JSON' });
     if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'request too large' });
     console.error('[api error]', req.method, req.path, err);
+    errors.noteError(res, err);
     res.status(500).json({ error: 'internal error' });
   });
 

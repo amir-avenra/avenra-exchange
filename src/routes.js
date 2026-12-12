@@ -15,10 +15,12 @@ const { prepareSharePhoto } = require('./bot');
 const { ensureAvatar } = require('./avatars');
 const tradeEvents = require('./events');
 const alerts = require('./alerts');
+const errorStats = require('./errors');
 const MAX_ACTIVE_ALERTS = 10;
 const MAX_FAVORITES = 40;
 const NOTIFY_KEYS = ['fills', 'protect', 'liq_warn', 'price_alerts'];
 const { createLimiter } = require('./ratelimit');
+const crypto = require('crypto');
 
 const ASSETS = ['USDT', 'BTC', 'ETH', 'BNB', 'SOL', 'XRP', 'GRAM', 'NOT', 'DOGE', 'TRX', 'ADA', 'LINK', 'AVAX', 'XLM', 'SUI', 'LTC', 'DOT', 'XAU', 'XAG', 'WTI'];
 
@@ -867,6 +869,90 @@ function createRouter(store, prices) {
     res.json(await store.setPrefs(id.uid, { favorites: out }));
   }));
 
+  // ---- v3.6: weekly leaderboard --------------------------------------
+  // Ranks realized futures PnL of the last 7 days. Privacy: only aliases
+  // leave the server (HMAC of the uid -> adjective + animal + number); a
+  // user can hide themselves; frozen accounts never rank.
+  const LB_MIN_TRADES = 3, LB_TOP = 20;
+  const LB_SECRET = process.env.LB_SECRET || process.env.TELEGRAM_BOT_TOKEN || 'avenra-lb';
+  const LB_ADJ = [['Swift','تیزپا'],['Calm','آرام'],['Bold','جسور'],['Lucky','خوش‌شانس'],['Sharp','تیزبین'],['Quiet','ساکت'],['Brave','شجاع'],['Clever','زیرک'],['Steady','استوار'],['Wild','وحشی'],['Silver','نقره‌ای'],['Golden','طلایی'],['Misty','مه‌آلود'],['Rapid','سریع'],['Noble','نجیب'],['Fierce','خشمگین']];
+  const LB_ANI = [['Falcon','شاهین'],['Tiger','ببر'],['Wolf','گرگ'],['Fox','روباه'],['Eagle','عقاب'],['Panda','پاندا'],['Lynx','سیاه‌گوش'],['Otter','سمور'],['Hawk','قوش'],['Bear','خرس'],['Cobra','کبرا'],['Raven','کلاغ'],['Shark','کوسه'],['Dolphin','دلفین'],['Leopard','پلنگ'],['Whale','نهنگ']];
+  function lbAlias(uid) {
+    const h = crypto.createHmac('sha256', LB_SECRET).update(String(uid)).digest();
+    const a = LB_ADJ[h[0] % LB_ADJ.length], n = LB_ANI[h[1] % LB_ANI.length], num = 10 + (h[2] % 90);
+    return { en: `${a[0]} ${n[0]} ${num}`, fa: `${n[1]} ${a[1]} ${num}` };
+  }
+  const lbReturn = (r) => (D(r.margin).gt(0) ? D(r.pnl).mul(100).div(r.margin) : D(0));
+
+  router.get('/leaderboard', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const metric = req.query && req.query.metric === 'return' ? 'return' : 'profit';
+    const days = 7;
+    await store.ensureAccount(id.uid);
+    const rows = await store.leaderboardRows(days);
+    const value = (r) => (metric === 'return' ? lbReturn(r) : D(r.pnl));
+    const eligible = rows.filter((r) => r.trades >= LB_MIN_TRADES && !r.hidden && !r.frozen)
+        .sort((a, b) => { const va = value(a), vb = value(b); return (vb.gt(va) ? 1 : vb.lt(va) ? -1 : 0) || b.trades - a.trades || (a.uid < b.uid ? -1 : 1); });
+    const shape = (r, i) => ({
+      rank: i + 1, alias: lbAlias(r.uid), trades: r.trades, you: r.uid === id.uid,
+      profit: D(r.pnl).toDecimalPlaces(2).toString(), return_pct: lbReturn(r).toDecimalPlaces(2).toString(),
+    });
+    const top = eligible.slice(0, LB_TOP).map(shape);
+    const prefs = await store.getPrefs(id.uid);
+    const mine = rows.find((r) => r.uid === id.uid);
+    const idx = eligible.findIndex((r) => r.uid === id.uid);
+    const me = {
+      hidden: !!prefs.lb_hidden, alias: lbAlias(id.uid), trades: mine ? mine.trades : 0,
+      qualified: !!mine && mine.trades >= LB_MIN_TRADES, trades_needed: Math.max(0, LB_MIN_TRADES - (mine ? mine.trades : 0)),
+      rank: idx >= 0 ? idx + 1 : null, of: eligible.length,
+      profit: mine ? D(mine.pnl).toDecimalPlaces(2).toString() : '0.00',
+      return_pct: mine ? lbReturn(mine).toDecimalPlaces(2).toString() : '0.00',
+    };
+    res.json({ metric, days, min_trades: LB_MIN_TRADES, top, me, total: eligible.length });
+  }));
+
+  router.post('/prefs/leaderboard', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    const hidden = req.body && req.body.hidden;
+    if (typeof hidden !== 'boolean') return res.status(400).json({ error: 'hidden must be true or false' });
+    await store.ensureAccount(id.uid);
+    res.json(await store.setPrefs(id.uid, { lb_hidden: hidden }));
+  }));
+
+  // ---- v3.6: achievements (derived from existing history; nothing stored) ----
+  function bestStreak(days) {
+    let best = 0, run = 0, prev = null;
+    for (const d of days) {
+      const t = Date.parse(d + 'T00:00:00Z');
+      run = prev !== null && t - prev === 86400000 ? run + 1 : 1;
+      if (run > best) best = run; prev = t;
+    }
+    return best;
+  }
+  function buildAchievements(st) {
+    const streak = bestStreak(st.days || []);
+    const defs = [
+      ['first_trade', Math.min(st.trades, 1), 1],
+      ['first_win', Math.min(st.profit_closes, 1), 1],
+      ['ten_trades', Math.min(st.trades, 10), 10],
+      ['explorer', Math.min(st.symbols, 5), 5],
+      ['streak_3', Math.min(streak, 3), 3],
+      ['streak_7', Math.min(streak, 7), 7],
+      ['survivor', st.liquidated_at && st.trades_after_liq > 0 ? 1 : 0, 1],
+    ];
+    const list = defs.map(([id, progress, target]) => ({ id, progress, target, unlocked: progress >= target }));
+    return { achievements: list, unlocked: list.filter((a) => a.unlocked).length, total: list.length, best_streak: streak };
+  }
+  router.buildAchievements = buildAchievements; // exposed for tests
+  router.get('/achievements', asyncHandler(async (req, res) => {
+    const id = requireIdentity(req, res);
+    if (!id) return;
+    await store.ensureAccount(id.uid);
+    res.json(buildAchievements(await store.achievementStats(id.uid)));
+  }));
+
   router.post('/prefs/lang', asyncHandler(async (req, res) => {
     const id = requireIdentity(req, res);
     if (!id) return;
@@ -1018,7 +1104,15 @@ function createRouter(store, prices) {
     if (!admin) return;
     let db = true;
     try { await store.ping(); } catch { db = false; }
-    res.json({ ...(await store.overview()), health: { db, prices: prices.status ? prices.status() : {} } });
+    res.json({ ...(await store.overview()), errors: errorStats.summary(), health: { db, prices: prices.status ? prices.status() : {} } });
+  }));
+
+  // 30-day (or 7/90) daily series for the admin trend chart.
+  router.get('/admin/trends', asyncHandler(async (req, res) => {
+    const admin = requireAdmin(req, res);
+    if (!admin) return;
+    const days = [7, 30, 90].includes(Number(req.query.days)) ? Number(req.query.days) : 30;
+    res.json({ days, series: await store.trends(days) });
   }));
 
   // All open positions across users, with live mark price and unrealized

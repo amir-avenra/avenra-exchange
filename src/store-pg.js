@@ -219,23 +219,54 @@ function createPgStore(databaseUrl) {
 
     // ---- v3.4: prefs + price alerts ----
     async getPrefs(uid) {
-      const { rows } = await pool.query('SELECT favorites, notify, lang FROM user_prefs WHERE uid = $1', [uid]);
-      const r = rows[0] || { favorites: [], notify: {}, lang: 'en' };
-      return { favorites: r.favorites, notify: { fills: true, protect: true, liq_warn: true, price_alerts: true, ...r.notify }, lang: r.lang };
+      const { rows } = await pool.query('SELECT favorites, notify, lang, lb_hidden FROM user_prefs WHERE uid = $1', [uid]);
+      const r = rows[0] || { favorites: [], notify: {}, lang: 'en', lb_hidden: false };
+      return { favorites: r.favorites, notify: { fills: true, protect: true, liq_warn: true, price_alerts: true, ...r.notify }, lang: r.lang, lb_hidden: !!r.lb_hidden };
     },
     async setPrefs(uid, patch) {
       const ok = await pool.query('SELECT 1 FROM accounts WHERE uid = $1', [uid]);
       if (!ok.rows.length) return null;
       await pool.query(
-        `INSERT INTO user_prefs (uid, favorites, notify, lang) VALUES ($1, COALESCE($2::text[], '{}'), COALESCE($3::jsonb, '{}'::jsonb), COALESCE($4, 'en'))
+        `INSERT INTO user_prefs (uid, favorites, notify, lang, lb_hidden) VALUES ($1, COALESCE($2::text[], '{}'), COALESCE($3::jsonb, '{}'::jsonb), COALESCE($4, 'en'), COALESCE($5, false))
          ON CONFLICT (uid) DO UPDATE SET
            favorites = COALESCE($2::text[], user_prefs.favorites),
            notify = user_prefs.notify || COALESCE($3::jsonb, '{}'::jsonb),
            lang = COALESCE($4, user_prefs.lang),
+           lb_hidden = COALESCE($5, user_prefs.lb_hidden),
            updated_at = now()`,
-        [uid, patch.favorites || null, patch.notify ? JSON.stringify(patch.notify) : null, patch.lang || null]);
-      const { rows } = await pool.query('SELECT favorites, notify, lang FROM user_prefs WHERE uid = $1', [uid]);
-      return { favorites: rows[0].favorites, notify: { fills: true, protect: true, liq_warn: true, price_alerts: true, ...rows[0].notify }, lang: rows[0].lang };
+        [uid, patch.favorites || null, patch.notify ? JSON.stringify(patch.notify) : null, patch.lang || null, typeof patch.lb_hidden === 'boolean' ? patch.lb_hidden : null]);
+      const { rows } = await pool.query('SELECT favorites, notify, lang, lb_hidden FROM user_prefs WHERE uid = $1', [uid]);
+      return { favorites: rows[0].favorites, notify: { fills: true, protect: true, liq_warn: true, price_alerts: true, ...rows[0].notify }, lang: rows[0].lang, lb_hidden: !!rows[0].lb_hidden };
+    },
+    // v3.6: per-user closed-futures aggregates over the last N days.
+    async leaderboardRows(days) {
+      const { rows } = await pool.query(
+        `SELECT f.uid, COALESCE(SUM(f.realized_pnl),0)::text AS pnl, COALESCE(SUM(f.margin),0)::text AS margin,
+                COUNT(*)::int AS trades, COALESCE(a.frozen,false) AS frozen, COALESCE(p.lb_hidden,false) AS hidden
+         FROM futures_positions f
+         JOIN accounts a ON a.uid = f.uid
+         LEFT JOIN user_prefs p ON p.uid = f.uid
+         WHERE f.status <> 'open' AND f.closed_at >= now() - ($1::int * interval '1 day')
+         GROUP BY f.uid, a.frozen, p.lb_hidden`, [days]);
+      return rows;
+    },
+    // v3.6: raw facts for achievements.
+    async achievementStats(uid) {
+      const t = await pool.query(
+        `SELECT COUNT(*)::int AS trades, COUNT(DISTINCT symbol)::int AS symbols,
+                COALESCE(array_agg(DISTINCT to_char(created_at AT TIME ZONE 'utc','YYYY-MM-DD')), '{}') AS days
+         FROM trades WHERE uid = $1`, [uid]);
+      const f = await pool.query(
+        `SELECT COUNT(*) FILTER (WHERE realized_pnl > 0)::int AS wins,
+                MIN(closed_at) FILTER (WHERE status = 'liquidated') AS liq
+         FROM futures_positions WHERE uid = $1 AND status <> 'open'`, [uid]);
+      const liq = f.rows[0].liq || null;
+      let after = 0;
+      if (liq) after = (await pool.query('SELECT COUNT(*)::int AS n FROM trades WHERE uid = $1 AND created_at > $2', [uid, liq])).rows[0].n;
+      return {
+        trades: t.rows[0].trades, symbols: t.rows[0].symbols, days: [...t.rows[0].days].sort(),
+        profit_closes: f.rows[0].wins, liquidated_at: liq ? new Date(liq).toISOString() : null, trades_after_liq: after,
+      };
     },
     async createAlert(uid, { symbol, direction, price }, maxActive) {
       return withTx(async (c) => {
@@ -331,6 +362,21 @@ function createPgStore(databaseUrl) {
                 (SELECT COALESCE(SUM(fee),0)::text FROM trades WHERE created_at > now() - interval '24 hours') AS fees_24h,
                 (SELECT COUNT(*)::int FROM futures_positions WHERE status = 'liquidated' AND closed_at > now() - interval '24 hours') AS liquidations_24h`);
       return rows[0];
+    },
+
+    async trends(days = 30) {
+      const { rows } = await pool.query(
+        `WITH days AS (
+           SELECT generate_series((now() AT TIME ZONE 'utc')::date - ($1::int - 1), (now() AT TIME ZONE 'utc')::date, interval '1 day')::date AS day),
+         u AS (SELECT (created_at AT TIME ZONE 'utc')::date AS day, COUNT(*)::int AS n
+               FROM accounts WHERE created_at >= now() - (($1::int + 1) || ' days')::interval GROUP BY 1),
+         t AS (SELECT (created_at AT TIME ZONE 'utc')::date AS day, COUNT(*)::int AS n,
+                      COALESCE(SUM(total),0)::text AS vol, COUNT(DISTINCT uid)::int AS act
+               FROM trades WHERE created_at >= now() - (($1::int + 1) || ' days')::interval GROUP BY 1)
+         SELECT to_char(days.day, 'YYYY-MM-DD') AS day, COALESCE(u.n,0) AS new_users, COALESCE(t.n,0) AS trades,
+                COALESCE(t.vol,'0') AS volume, COALESCE(t.act,0) AS active_users
+         FROM days LEFT JOIN u USING (day) LEFT JOIN t USING (day) ORDER BY days.day`, [days]);
+      return rows;
     },
 
     async setProtection(uid, id, tp, sl) {
